@@ -2001,6 +2001,7 @@ describe("SubscriptionService", () => {
 					status = "ACTIVE"; // webhook delivered right after Asaas created it
 					return buildAsaasSubscription();
 				});
+
 				db.on("update", subscriptionTable)
 					.mockResolvedValueOnce([])
 					.mockRejectedValueOnce(new Error("connection terminated"));
@@ -2045,7 +2046,7 @@ describe("SubscriptionService", () => {
 			await expect(service.activateFromPayment(SUBSCRIPTION_ID)).resolves.toBe(true);
 
 			const [update] = db.ran("update", subscriptionTable);
-			expect(update?.set).toEqual({ status: "ACTIVE" });
+			expect(update?.set).toMatchObject({ status: "ACTIVE" });
 			expect(whereParams(update)).toEqual([SUBSCRIPTION_ID, "PENDING"]);
 		});
 
@@ -2278,9 +2279,9 @@ describe("SubscriptionService", () => {
 			const failure = new Error("connection terminated");
 			db.on("update", promoCodeRedemptions).mockRejectedValue(failure);
 
-			await expect(
-				service.deactivate(SUBSCRIPTION_ID, undefined, "PAYMENT_REFUNDED"),
-			).rejects.toBe(failure);
+			await expect(service.deactivate(SUBSCRIPTION_ID, undefined, "PAYMENT_REFUNDED")).rejects.toBe(
+				failure,
+			);
 
 			await expect(db.transaction.mock.results[0]?.value).rejects.toBe(failure);
 		});
@@ -2408,17 +2409,20 @@ describe("SubscriptionService", () => {
 		it.each([
 			["the last discounted cycle was paid", 3, 3],
 			["more charges were paid than discounted cycles", 1, 2],
-		])("should remove the discount on Asaas when %s", async (_label, durationInCicle, paidCharges) => {
-			arrangeExhausted({ durationInCicle }, paidCharges);
+		])(
+			"should remove the discount on Asaas when %s",
+			async (_label, durationInCicle, paidCharges) => {
+				arrangeExhausted({ durationInCicle }, paidCharges);
 
-			await expect(service.endDiscountIfExhausted(SUBSCRIPTION_ID)).resolves.toBe(true);
+				await expect(service.endDiscountIfExhausted(SUBSCRIPTION_ID)).resolves.toBe(true);
 
-			expect(payment.updateSubscription).toHaveBeenCalledTimes(1);
-			expect(payment.updateSubscription).toHaveBeenCalledWith("sub_fake_1", {
-				discount: { value: 0, dueDateLimitDays: 0, type: "PERCENTAGE" },
-				updatePendingPayments: true,
-			});
-		});
+				expect(payment.updateSubscription).toHaveBeenCalledTimes(1);
+				expect(payment.updateSubscription).toHaveBeenCalledWith("sub_fake_1", {
+					discount: { value: 0, dueDateLimitDays: 0, type: "PERCENTAGE" },
+					updatePendingPayments: true,
+				});
+			},
+		);
 
 		it("should keep the discount type of a fixed code when removing the discount", async () => {
 			arrangeExhausted({ discountType: "FIXED", discountValue: 500 });

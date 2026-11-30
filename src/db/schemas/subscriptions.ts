@@ -8,6 +8,7 @@ export const subscriptionsTableStatus = pgEnum("subscription_status", [
 	"ACTIVE",
 	"EXPIRED",
 	"INACTIVE",
+	"FAILED",
 ]);
 
 export const subscriptionTable = pgTable(
@@ -21,7 +22,7 @@ export const subscriptionTable = pgTable(
 			.references(() => planTable.id)
 			.notNull(),
 		status: subscriptionsTableStatus().default("PENDING"),
-		subscribedAt: timestamp("subscribed_at").defaultNow(),
+		subscribedAt: timestamp("subscribed_at"),
 		cancelledAt: timestamp("cancelled_at"),
 		cancelReason: text("cancel_reason"),
 		customerId: varchar(), // Asaas customer id (cus_...); null until the customer is created

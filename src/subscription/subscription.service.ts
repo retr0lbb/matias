@@ -226,8 +226,21 @@ export class SubscriptionService {
 			// Nothing was charged: drop the intent so the user can try again.
 			await this.db
 				.delete(promoCodeRedemptions)
-				.where(eq(promoCodeRedemptions.subscriptionId, newSubscription.id));
-			await this.db.delete(subscriptionTable).where(eq(subscriptionTable.id, newSubscription.id));
+				.where(
+					and(
+						eq(promoCodeRedemptions.subscriptionId, newSubscription.id),
+						eq(subscriptionTable.status, "PENDING"),
+					),
+				);
+			await this.db
+				.update(subscriptionTable)
+				.set({ status: "FAILED" })
+				.where(
+					and(
+						eq(subscriptionTable.id, newSubscription.id),
+						eq(subscriptionTable.status, "PENDING"),
+					),
+				);
 			throw error;
 		}
 	}
@@ -286,7 +299,7 @@ export class SubscriptionService {
 		return this.db.transaction(async (tx) => {
 			const [activated] = await tx
 				.update(subscriptionTable)
-				.set({ status: "ACTIVE" })
+				.set({ status: "ACTIVE", subscribedAt: new Date() })
 				.where(and(match, eq(subscriptionTable.status, "PENDING")))
 				.returning();
 
