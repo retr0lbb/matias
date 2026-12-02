@@ -45,10 +45,11 @@ export class PaymentService {
 	 * customers: callers must store the returned `id` and reuse it.
 	 */
 	async createCustomer(input: CreateAsaasCustomerInput): Promise<AsaasCustomer> {
-		return this.post<AsaasCustomer>("/customers", {
+		const customer = await this.post<AsaasCustomer | null>("/customers", {
 			...input,
 			cpfCnpj: input.cpfCnpj.replace(/\D/g, ""),
 		});
+		return this.requireId(customer, "POST /customers");
 	}
 
 	/**
@@ -56,7 +57,8 @@ export class PaymentService {
 	 * payment: Asaas generates one charge per cycle.
 	 */
 	async createSubscription(input: CreateAsaasSubscriptionInput): Promise<AsaasSubscription> {
-		return this.post<AsaasSubscription>("/subscriptions", input);
+		const subscription = await this.post<AsaasSubscription | null>("/subscriptions", input);
+		return this.requireId(subscription, "POST /subscriptions");
 	}
 
 	/** Changes an existing Asaas subscription (`sub_...`). */
@@ -93,15 +95,30 @@ export class PaymentService {
 	}
 
 	/**
+	 * Finds the Asaas subscription created with this `externalReference` (our
+	 * local subscription id). Returns null when there is none, or only deleted
+	 * ones; every other failure throws like the other calls.
+	 */
+	async findSubscriptionByExternalReference(
+		externalReference: string,
+	): Promise<AsaasSubscription | null> {
+		const list = await this.request<{ data?: AsaasSubscription[] } | null>(
+			"GET",
+			`/subscriptions?externalReference=${encodeURIComponent(externalReference)}`,
+		);
+		return list?.data?.find((subscription) => !subscription.deleted) ?? null;
+	}
+
+	/**
 	 * Lists the charges Asaas already generated for a subscription. The first
 	 * one exists right after the subscription is created.
 	 */
 	async listSubscriptionPayments(subscriptionId: string): Promise<AsaasPayment[]> {
-		const list = await this.request<{ data?: AsaasPayment[] }>(
+		const list = await this.request<{ data?: AsaasPayment[] } | null>(
 			"GET",
 			`/subscriptions/${encodeURIComponent(subscriptionId)}/payments`,
 		);
-		return list.data ?? [];
+		return list?.data ?? [];
 	}
 
 	/**
@@ -120,6 +137,15 @@ export class PaymentService {
 		}
 
 		return true;
+	}
+
+	/** A created resource without an id is a provider error, not a success. */
+	private requireId<T extends { id?: string | null }>(resource: T | null, call: string): T {
+		if (!resource?.id) {
+			this.logger.error(`Asaas ${call} answered 2xx without an id`);
+			throw new BadGatewayException("Payment provider error");
+		}
+		return resource;
 	}
 
 	private post<T>(path: string, body: object): Promise<T> {
@@ -175,7 +201,13 @@ export class PaymentService {
 			throw new BadGatewayException("Payment provider error");
 		}
 
-		return (await response.json()) as T;
+		try {
+			return (await response.json()) as T;
+		} catch {
+			// A proxy page or a truncated body: Asaas did not give us its answer.
+			this.logger.error(`Asaas ${method} ${path} answered ${response.status} with a body that is not JSON`);
+			throw new BadGatewayException("Payment provider error");
+		}
 	}
 }
 

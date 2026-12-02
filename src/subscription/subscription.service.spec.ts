@@ -3,6 +3,7 @@ import {
 	BadRequestException,
 	ConflictException,
 	InternalServerErrorException,
+	Logger,
 	ServiceUnavailableException,
 	UnauthorizedException,
 } from "@nestjs/common";
@@ -10,7 +11,7 @@ import { getDrizzleToken } from "@nestjs/drizzle";
 import { Test } from "@nestjs/testing";
 import { getTableName, type SQL, type Table } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import type { Mock, MockedFunction } from "vitest";
+import type { Mock, MockedFunction, MockInstance } from "vitest";
 import { paymentTables } from "../db/schemas/payments.js";
 import { planTable } from "../db/schemas/plans.js";
 import { promoCodeRedemptions } from "../db/schemas/promo-code-redemptions.js";
@@ -20,11 +21,16 @@ import { type User, userTable } from "../db/schemas/user.js";
 import type { AsaasCustomer } from "../payment/dto/asaas-customer.dto.js";
 import type { AsaasPayment, AsaasSubscription } from "../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../payment/payment.service.js";
+import {
+	CLEANUP_STATUS_ENUM,
+	MrBeliargeService,
+} from "../shared/crons/mr_beliarge/beliarge.service.js";
 import type { SubscribeDTO } from "./dto/create-subscription.dto.js";
-import { SubscriptionService } from "./subscription.service.js";
+import { PROMO_RESERVATION_MS, SubscriptionService } from "./subscription.service.js";
 
 // Tests marked with "GAP:" describe behavior the service should have but does
 // not have yet. They are expected to fail until the source is fixed.
+// (None are open right now.)
 
 const NOW = new Date("2026-11-13T12:00:00.000Z");
 const USER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -61,6 +67,15 @@ const dialect = new PgDialect();
 /** Values bound in the WHERE clause of a recorded query. */
 const whereParams = (query: QueryRecord | undefined): unknown[] =>
 	query?.where ? dialect.sqlToQuery(query.where).params : [];
+
+/** Epoch ms of the timestamp bound in a WHERE clause (the reservation cutoff), or -Infinity. */
+const reservationCutoffOf = (query: QueryRecord | undefined): number => {
+	const param = whereParams(query).find(
+		(value) =>
+			value instanceof Date || (typeof value === "string" && /^\d{4}-\d{2}-\d{2}[T ]/.test(value)),
+	);
+	return param === undefined ? Number.NEGATIVE_INFINITY : new Date(param as Date | string).getTime();
+};
 
 /**
  * Fake Drizzle client. Every chain (`select().from().where()`, `insert()...`)
@@ -201,6 +216,12 @@ const createPaymentServiceMock = () => ({
 
 type PaymentServiceMock = ReturnType<typeof createPaymentServiceMock>;
 
+const createBeliargeMock = () => ({
+	cleanPreviousSub: vi.fn() as unknown as MockedFunction<MrBeliargeService["cleanPreviousSub"]>,
+});
+
+type BeliargeMock = ReturnType<typeof createBeliargeMock>;
+
 const buildUser = (overrides: Partial<User> = {}): User => ({
 	id: USER_ID,
 	name: "Fake User",
@@ -255,6 +276,7 @@ const buildSubscriptionRow = (overrides: Partial<SubscriptionRow> = {}): Subscri
 	cancelReason: null,
 	customerId: null,
 	asaasSubscriptionId: null,
+	createdAt: NOW,
 	...overrides,
 });
 
@@ -310,6 +332,7 @@ describe("SubscriptionService", () => {
 	let service: SubscriptionService;
 	let db: DbMock;
 	let payment: PaymentServiceMock;
+	let beliarge: BeliargeMock;
 
 	/** Everything a first-time subscriber needs for the whole flow to succeed. */
 	const arrangeHappyPath = () => {
@@ -325,6 +348,20 @@ describe("SubscriptionService", () => {
 		db.on("select", promoCodesTable).mockResolvedValue([buildPromo(overrides)]);
 	};
 
+	/** Updates that set the subscription status to FAILED. */
+	const failedMarks = () =>
+		db
+			.ran("update", subscriptionTable)
+			.filter((query) => (query.set as { status?: string }).status === "FAILED");
+
+	/** The catch block keeps the intent and marks it FAILED, only while still PENDING. */
+	const expectMarkedFailed = () => {
+		const marks = failedMarks();
+		expect(marks).toHaveLength(1);
+		expect(marks[0]?.set).toEqual({ status: "FAILED" });
+		expect(whereParams(marks[0])).toEqual([SUBSCRIPTION_ID, "PENDING"]);
+	};
+
 	/** Also true for writes made in a transaction that was rolled back. */
 	const expectNothingWritten = () => {
 		expect(db.ran("insert", subscriptionTable)).toHaveLength(0);
@@ -336,12 +373,16 @@ describe("SubscriptionService", () => {
 	beforeEach(async () => {
 		db = createDbMock();
 		payment = createPaymentServiceMock();
+		beliarge = createBeliargeMock();
+		// A previous intent is left alone unless a test says otherwise.
+		beliarge.cleanPreviousSub.mockResolvedValue(CLEANUP_STATUS_ENUM.UNRESOLVED);
 
 		const module = await Test.createTestingModule({
 			providers: [
 				SubscriptionService,
 				{ provide: getDrizzleToken(), useValue: db },
 				{ provide: PaymentService, useValue: payment },
+				{ provide: MrBeliargeService, useValue: beliarge },
 			],
 		}).compile();
 
@@ -488,7 +529,7 @@ describe("SubscriptionService", () => {
 				// It ran inside the transaction, and the transaction was rolled back.
 				expect(insertSubscription).toHaveBeenCalledTimes(1);
 				expect(db.ran("insert", subscriptionTable)).toHaveLength(0);
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				expect(db.ran("update", subscriptionTable)).toHaveLength(0);
 			});
 
 			it.each([
@@ -586,7 +627,7 @@ describe("SubscriptionService", () => {
 				).resolves.toBeDefined();
 			});
 
-			it("should count PENDING and APPLIED redemptions of the code for the global limit", async () => {
+			it("should count APPLIED redemptions and PENDING ones reserved in the last 24 hours for the global limit", async () => {
 				arrangeHappyPath();
 				arrangePromo({ maxRedemptionsGlobal: 5 });
 				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
@@ -595,8 +636,9 @@ describe("SubscriptionService", () => {
 
 				expect(whereParams(db.ran("select", promoCodeRedemptions)[0])).toEqual([
 					PROMO_ID,
-					"PENDING",
 					"APPLIED",
+					"PENDING",
+					new Date(NOW.getTime() - PROMO_RESERVATION_MS).toISOString(),
 				]);
 			});
 
@@ -641,7 +683,7 @@ describe("SubscriptionService", () => {
 				).resolves.toBeDefined();
 			});
 
-			it("should count the PENDING and APPLIED redemptions of this user for the user limit", async () => {
+			it("should count the APPLIED redemptions and PENDING ones reserved in the last 24 hours of this user for the user limit", async () => {
 				arrangeHappyPath();
 				arrangePromo({ maxRedemptionsUser: 2 });
 				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
@@ -651,9 +693,23 @@ describe("SubscriptionService", () => {
 				expect(whereParams(db.ran("select", promoCodeRedemptions)[0])).toEqual([
 					PROMO_ID,
 					USER_ID,
-					"PENDING",
 					"APPLIED",
+					"PENDING",
+					new Date(NOW.getTime() - PROMO_RESERVATION_MS).toISOString(),
 				]);
+			});
+
+			it("should keep counting a PENDING redemption whose created_at is null", async () => {
+				arrangeHappyPath();
+				arrangePromo({ maxRedemptionsUser: 2 });
+				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
+
+				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+
+				const [countQuery] = db.ran("select", promoCodeRedemptions);
+				expect(countQuery?.where && dialect.sqlToQuery(countQuery.where).sql).toContain(
+					'"promo_code_redemption"."created_at" is null',
+				);
 			});
 
 			it("should check the global limit before the user limit when both are set", async () => {
@@ -871,8 +927,7 @@ describe("SubscriptionService", () => {
 				expectNothingWritten();
 			});
 
-			// GAP: is_active is nullable and only `=== false` is rejected, so a plan
-			// that listPlans hides (is_active null) can still be subscribed to.
+			// is_active is nullable: a plan listPlans hides (null) cannot be subscribed to either.
 			it("should throw BadRequestException when the plan has is_active null", async () => {
 				arrangeHappyPath();
 				db.on("select", planTable).mockResolvedValue([buildPlan({ is_active: null })]);
@@ -923,8 +978,8 @@ describe("SubscriptionService", () => {
 			it.each([
 				[2990, 29.9],
 				[1999, 19.99],
-				[100, 1],
-				[1, 0.01],
+				[500, 5],
+				[501, 5.01],
 				[10000, 100],
 			])("should charge %i cents as %d on Asaas", async (price, value) => {
 				arrangeHappyPath();
@@ -935,14 +990,28 @@ describe("SubscriptionService", () => {
 				expect(payment.createSubscription).toHaveBeenCalledWith(expect.objectContaining({ value }));
 			});
 
-			// GAP: nothing stops a free or negative plan from being sent to Asaas.
-			it.each([0, -100])("should not call Asaas when the plan price is %i", async (price) => {
+			// Asaas refuses a charge below MIN_CHARGE_CENTS (R$ 5,00).
+			it.each([0, -100, 499])(
+				"should throw BadRequestException without writing anything when the plan price is %i",
+				async (price) => {
+					arrangeHappyPath();
+					db.on("select", planTable).mockResolvedValue([buildPlan({ price })]);
+
+					const act = service.createSubscription(buildUser(), buildPayload());
+
+					await expect(act).rejects.toThrow(BadRequestException);
+					await expect(act).rejects.toThrow("Cannot subscribe to this plan");
+					expectNothingWritten();
+				},
+			);
+
+			it("should accept a plan priced exactly at the minimum charge", async () => {
 				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([buildPlan({ price })]);
+				db.on("select", planTable).mockResolvedValue([buildPlan({ price: 500 })]);
 
-				await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
-
-				expect(payment.createSubscription).not.toHaveBeenCalled();
+				await expect(
+					service.createSubscription(buildUser(), buildPayload()),
+				).resolves.toBeDefined();
 			});
 		});
 
@@ -961,7 +1030,7 @@ describe("SubscriptionService", () => {
 				},
 			);
 
-			it("should look for a subscription of the same user to the same plan that is not INACTIVE", async () => {
+			it("should look for a subscription of the same user to the same plan that is neither INACTIVE nor FAILED", async () => {
 				arrangeHappyPath();
 
 				await service.createSubscription(buildUser(), buildPayload());
@@ -970,6 +1039,7 @@ describe("SubscriptionService", () => {
 					PLAN_ID,
 					USER_ID,
 					"INACTIVE",
+					"FAILED",
 				]);
 			});
 
@@ -987,12 +1057,86 @@ describe("SubscriptionService", () => {
 				expect(db.ran("insert", subscriptionTable)).toHaveLength(1);
 			});
 
+			it("should not try to clean up when the user has no subscription to the plan", async () => {
+				arrangeHappyPath();
+
+				await service.createSubscription(buildUser(), buildPayload());
+
+				expect(beliarge.cleanPreviousSub).not.toHaveBeenCalled();
+			});
+
+			it.each(["ACTIVE", "EXPIRED"] as const)(
+				"should not try to clean up when the existing subscription is %s",
+				async (status) => {
+					arrangeHappyPath();
+					db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow({ status })]);
+
+					await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
+
+					expect(beliarge.cleanPreviousSub).not.toHaveBeenCalled();
+				},
+			);
+
+			it("should hand the PENDING subscription to the cleanup when the user already has one", async () => {
+				arrangeHappyPath();
+				const pending = buildSubscriptionRow({ status: "PENDING" });
+				db.on("select", subscriptionTable).mockResolvedValue([pending]);
+
+				await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
+
+				expect(beliarge.cleanPreviousSub).toHaveBeenCalledExactlyOnceWith(pending);
+			});
+
+			it("should subscribe again when the cleanup removed the PENDING subscription", async () => {
+				arrangeHappyPath();
+				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
+				beliarge.cleanPreviousSub.mockResolvedValue(CLEANUP_STATUS_ENUM.CLEANED);
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload()),
+				).resolves.toBeDefined();
+				expect(db.ran("insert", subscriptionTable)).toHaveLength(1);
+				expect(payment.createSubscription).toHaveBeenCalledOnce();
+			});
+
+			it("should throw BadRequestException without writing anything when the PENDING subscription turns out to be paid", async () => {
+				arrangeHappyPath();
+				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
+				beliarge.cleanPreviousSub.mockResolvedValue(CLEANUP_STATUS_ENUM.PAID);
+
+				const act = service.createSubscription(buildUser(), buildPayload());
+
+				await expect(act).rejects.toThrow(BadRequestException);
+				await expect(act).rejects.toThrow("Subscription Already paid");
+				expectNothingWritten();
+			});
+
+			it("should reject without writing anything when the cleanup fails", async () => {
+				arrangeHappyPath();
+				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
+				beliarge.cleanPreviousSub.mockRejectedValue(new Error("asaas unavailable"));
+
+				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
+					"asaas unavailable",
+				);
+				expectNothingWritten();
+			});
+
 			it.each([
-				["on the error", Object.assign(new Error("duplicate key"), { code: "23505" })],
+				[
+					"on the error",
+					Object.assign(new Error("duplicate key"), {
+						code: "23505",
+						constraint: "one_live_subscription_per_user",
+					}),
+				],
 				[
 					"on the cause of the error",
 					new Error("Failed query", {
-						cause: Object.assign(new Error("duplicate key"), { code: "23505" }),
+						cause: Object.assign(new Error("duplicate key"), {
+							code: "23505",
+							constraint: "one_live_subscription_per_user",
+						}),
 					}),
 				],
 			])(
@@ -1014,7 +1158,10 @@ describe("SubscriptionService", () => {
 			it("should not run the cleanup deletes when the insert hits the unique index", async () => {
 				arrangeHappyPath();
 				db.on("insert", subscriptionTable).mockRejectedValue(
-					Object.assign(new Error("duplicate key"), { code: "23505" }),
+					Object.assign(new Error("duplicate key"), {
+						code: "23505",
+						constraint: "one_live_subscription_per_user",
+					}),
 				);
 
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
@@ -1038,21 +1185,27 @@ describe("SubscriptionService", () => {
 				expect(payment.createCustomer).not.toHaveBeenCalled();
 			});
 
-			// GAP: any unique violation raised in the transaction is reported as
-			// "already has a subscription", whichever constraint it came from.
-			it("should not report a subscription conflict when another unique constraint is violated", async () => {
+			// Only the one-live-subscription index means "already has a subscription".
+			it("should rethrow the original error when another unique constraint is violated", async () => {
 				arrangeHappyPath();
 				arrangePromo();
-				db.on("insert", promoCodeRedemptions).mockRejectedValue(
-					Object.assign(new Error("duplicate key"), {
-						code: "23505",
-						constraint: "promo_code_redemption_pkey",
-					}),
-				);
+				const failure = Object.assign(new Error("duplicate key"), {
+					code: "23505",
+					constraint: "promo_code_redemption_pkey",
+				});
+				db.on("insert", promoCodeRedemptions).mockRejectedValue(failure);
 
 				await expect(
 					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.not.toThrow("User already has a subscription in progress or active");
+				).rejects.toBe(failure);
+			});
+
+			it("should rethrow the original error when a unique violation names no constraint", async () => {
+				arrangeHappyPath();
+				const failure = Object.assign(new Error("duplicate key"), { code: "23505" });
+				db.on("insert", subscriptionTable).mockRejectedValue(failure);
+
+				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
 			});
 
 			it("should not record a redemption when the user is already subscribed", async () => {
@@ -1234,11 +1387,12 @@ describe("SubscriptionService", () => {
 				expect(result.paymentUrl).toBe("https://sandbox.asaas.example/i/first");
 			});
 
-			it("should not delete anything when the flow succeeds", async () => {
+			it("should not mark the intent FAILED nor release the redemption when the flow succeeds", async () => {
 				arrangeHappyPath();
 
 				await service.createSubscription(buildUser(), buildPayload());
 
+				expect(failedMarks()).toHaveLength(0);
 				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
 				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
 			});
@@ -1358,7 +1512,7 @@ describe("SubscriptionService", () => {
 
 				expect(result.paymentUrl).toBeNull();
 				expect(result.asaasSubscriptionId).toBe("sub_fake_1");
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				expect(failedMarks()).toHaveLength(0);
 				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
 			});
 		});
@@ -1369,7 +1523,7 @@ describe("SubscriptionService", () => {
 				["is down", new ServiceUnavailableException("Payment provider unavailable")],
 				["answers an error", new BadGatewayException("Payment provider error")],
 			])(
-				"should drop the local intent and rethrow when Asaas %s on customer creation",
+				"should mark the local intent FAILED and rethrow when Asaas %s on customer creation",
 				async (_l, failure) => {
 					arrangeHappyPath();
 					arrangePromo();
@@ -1379,22 +1533,28 @@ describe("SubscriptionService", () => {
 						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
 					).rejects.toBe(failure);
 
-					expect(whereParams(db.ran("delete", promoCodeRedemptions)[0])).toEqual([SUBSCRIPTION_ID]);
-					expect(whereParams(db.ran("delete", subscriptionTable)[0])).toEqual([SUBSCRIPTION_ID]);
+					expectMarkedFailed();
+					expect(whereParams(db.ran("delete", promoCodeRedemptions)[0])).toEqual([
+						SUBSCRIPTION_ID,
+						"PENDING",
+					]);
+					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
 					expect(payment.createSubscription).not.toHaveBeenCalled();
 				},
 			);
 
-			it("should delete the redemption before the subscription it references", async () => {
+			it("should mark the intent FAILED before releasing its redemption", async () => {
 				arrangeHappyPath();
 				payment.createCustomer.mockRejectedValue(new BadRequestException("Invalid CPF"));
 
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
 
-				const deletes = db.queries.filter((query) => query.operation === "delete");
-				expect(deletes.map((query) => query.table)).toEqual([
-					getTableName(promoCodeRedemptions),
-					getTableName(subscriptionTable),
+				const cleanup = db.queries.filter(
+					(query) => query.operation === "update" || query.operation === "delete",
+				);
+				expect(cleanup.map((query) => `${query.operation} ${query.table}`)).toEqual([
+					`update ${getTableName(subscriptionTable)}`,
+					`delete ${getTableName(promoCodeRedemptions)}`,
 				]);
 			});
 
@@ -1404,14 +1564,17 @@ describe("SubscriptionService", () => {
 
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
 
-				expect(db.ran("update", subscriptionTable)).toHaveLength(0);
+				// The only update is the FAILED mark.
+				const updates = db.ran("update", subscriptionTable);
+				expect(updates).toHaveLength(1);
+				expect(updates[0]?.set).toEqual({ status: "FAILED" });
 			});
 
 			it.each([
 				["rejects the data", new BadRequestException("Invalid customer")],
 				["answers an error", new BadGatewayException("Payment provider error")],
 			])(
-				"should drop the local intent and rethrow when Asaas %s on subscription creation",
+				"should mark the local intent FAILED and rethrow when Asaas %s on subscription creation",
 				async (_l, failure) => {
 					arrangeHappyPath();
 					payment.createSubscription.mockRejectedValue(failure);
@@ -1420,40 +1583,73 @@ describe("SubscriptionService", () => {
 						failure,
 					);
 
+					expectMarkedFailed();
 					expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(1);
-					expect(db.ran("delete", subscriptionTable)).toHaveLength(1);
+					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
 					expect(payment.listSubscriptionPayments).not.toHaveBeenCalled();
 				},
 			);
 
-			// GAP: a timeout on subscription creation does not mean Asaas did not
-			// create it. Deleting the local row then leaves a billable subscription
-			// on Asaas that nothing local points to.
-			it("should keep the local subscription when Asaas subscription creation times out", async () => {
-				arrangeHappyPath();
-				payment.createSubscription.mockRejectedValue(
-					new ServiceUnavailableException("Payment provider unavailable"),
-				);
+			// A timeout does not mean Asaas did not create it: the intent stays
+			// PENDING with its redemption, and the crons look it up on Asaas by id.
+			describe("when Asaas does not answer the subscription creation", () => {
+				const timeout = new ServiceUnavailableException("Payment provider unavailable");
+				let errorLog: MockInstance<Logger["error"]>;
 
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					ServiceUnavailableException,
-				);
+				beforeEach(() => {
+					errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
+					arrangeHappyPath();
+					arrangePromo();
+					payment.createSubscription.mockRejectedValue(timeout);
+				});
 
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				afterEach(() => {
+					vi.restoreAllMocks();
+				});
+
+				it("should not mark the local subscription FAILED when Asaas subscription creation times out", async () => {
+					await expect(
+						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+					).rejects.toBe(timeout);
+
+					expect(failedMarks()).toHaveLength(0);
+					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				});
+
+				it("should keep the redemption when Asaas subscription creation times out", async () => {
+					await service
+						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
+						.catch(() => undefined);
+
+					expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
+				});
+
+				it("should log the intent left PENDING when Asaas subscription creation times out", async () => {
+					await service
+						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
+						.catch(() => undefined);
+
+					expect(errorLog.mock.calls[0]?.join(" ")).toContain(SUBSCRIPTION_ID);
+				});
+
+				it("should still mark the intent FAILED when Asaas is down on customer creation", async () => {
+					payment.createCustomer.mockRejectedValue(timeout);
+
+					await service
+						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
+						.catch(() => undefined);
+
+					expectMarkedFailed();
+				});
 			});
 
-			// GAP: the customer id only lives on the subscription row that the
-			// cleanup deletes, so the retry creates a second customer on Asaas.
+			// The FAILED intent keeps its customer id, so the retry finds it.
 			it("should reuse the Asaas customer on the retry after subscription creation failed", async () => {
 				arrangeHappyPath();
 				const stored: { customerId: string | null }[] = [];
 				db.on("update", subscriptionTable).mockImplementation(async (query) => {
 					const set = query.set as { customerId?: string };
 					if (set.customerId) stored.push({ customerId: set.customerId });
-					return [];
-				});
-				db.on("delete", subscriptionTable).mockImplementation(async () => {
-					stored.length = 0;
 					return [];
 				});
 				db.on("select", subscriptionTable).mockImplementation(async (query) =>
@@ -1471,16 +1667,25 @@ describe("SubscriptionService", () => {
 		});
 
 		describe("database failures", () => {
-			it("should not call Asaas when inserting the local subscription fails", async () => {
+			it("should mark the intent as FAILED when the previous customer lookup fails", async () => {
 				arrangeHappyPath();
-				db.on("insert", subscriptionTable).mockRejectedValue(new Error("connection terminated"));
+				const failure = new Error("connection terminated");
+				db.on("select", subscriptionTable).mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
 
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					"connection terminated",
-				);
+				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
+
+				// the intent is kept, only its status changes
+				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+
+				const [update] = db.ran("update", subscriptionTable);
+				expect(update?.set).toEqual({ status: "FAILED" });
+				expect(whereParams(update)).toEqual([SUBSCRIPTION_ID, "PENDING"]);
+
+				// the reserved promo code is released
+				const [redemptionDelete] = db.ran("delete", promoCodeRedemptions);
+				expect(whereParams(redemptionDelete)).toEqual([SUBSCRIPTION_ID, "PENDING"]);
 
 				expect(payment.createCustomer).not.toHaveBeenCalled();
-				expect(payment.createSubscription).not.toHaveBeenCalled();
 			});
 
 			it("should reject without writing anything when the plan lookup fails", async () => {
@@ -1503,17 +1708,6 @@ describe("SubscriptionService", () => {
 				expectNothingWritten();
 			});
 
-			it("should drop the local intent when the previous customer lookup fails", async () => {
-				arrangeHappyPath();
-				const failure = new Error("connection terminated");
-				db.on("select", subscriptionTable).mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
-
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(1);
-				expect(payment.createCustomer).not.toHaveBeenCalled();
-			});
-
 			it("should not create the Asaas subscription when storing the customer id fails", async () => {
 				arrangeHappyPath();
 				const failure = new Error("connection terminated");
@@ -1522,42 +1716,70 @@ describe("SubscriptionService", () => {
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
 
 				expect(payment.createSubscription).not.toHaveBeenCalled();
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(1);
+				expectMarkedFailed();
 			});
 
-			// GAP: this is the orphan. Asaas already created the subscription (and
-			// will bill it), then saving its id fails and the catch block deletes
-			// the only local row that pointed to it.
-			it("should keep the local subscription when storing the Asaas subscription id fails", async () => {
-				arrangeHappyPath();
-				db.on("update", subscriptionTable)
-					.mockResolvedValueOnce([])
-					.mockRejectedValueOnce(new Error("connection terminated"));
+			// The orphan: Asaas already created the subscription (and will bill it),
+			// then saving its id fails. The row stays PENDING for CountOlaf, which
+			// finds it on Asaas by its externalReference and links it.
+			describe("when storing the Asaas subscription id fails", () => {
+				const failure = new Error("connection terminated");
 
-				await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
+				const arrangeOrphan = () => {
+					arrangeHappyPath();
+					db.on("update", subscriptionTable)
+						.mockResolvedValueOnce([]) // stores the customer id
+						.mockRejectedValueOnce(failure); // stores the Asaas subscription id
+				};
 
-				expect(payment.createSubscription).toHaveBeenCalledTimes(1);
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				beforeEach(() => {
+					vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
+				});
+
+				afterEach(() => {
+					vi.restoreAllMocks();
+				});
+
+				it("should not mark the local subscription FAILED when storing the Asaas subscription id fails", async () => {
+					arrangeOrphan();
+
+					await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(
+						failure,
+					);
+
+					expect(payment.createSubscription).toHaveBeenCalledTimes(1);
+					expect(failedMarks()).toHaveLength(0);
+					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				});
+
+				it("should keep the redemption when storing the Asaas subscription id fails", async () => {
+					arrangeOrphan();
+					arrangePromo();
+
+					await expect(
+						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+					).rejects.toBe(failure);
+
+					expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
+					expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
+				});
+
+				it("should log the orphan with both ids when storing the Asaas subscription id fails", async () => {
+					const errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
+					arrangeOrphan();
+
+					await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
+
+					const message = errorLog.mock.calls[0]?.join(" ");
+					expect(message).toContain(SUBSCRIPTION_ID);
+					expect(message).toContain("sub_fake_1");
+				});
 			});
 
-			// GAP: same orphan seen from the redemption side.
-			it("should keep the redemption when storing the Asaas subscription id fails", async () => {
-				arrangeHappyPath();
-				arrangePromo();
-				db.on("update", subscriptionTable)
-					.mockResolvedValueOnce([])
-					.mockRejectedValueOnce(new Error("connection terminated"));
-
-				await service
-					.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
-					.catch(() => undefined);
-
-				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
-			});
-
-			// GAP: when the cleanup itself fails, its error replaces the Asaas error
-			// the user should see.
+			// When the cleanup itself fails, the Asaas error is still the one the
+			// user sees; the cleanup failure is only logged.
 			it("should rethrow the Asaas error when deleting the redemption fails during cleanup", async () => {
+				vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 				arrangeHappyPath();
 				const asaasFailure = new BadRequestException("Invalid CPF");
 				payment.createCustomer.mockRejectedValue(asaasFailure);
@@ -1568,34 +1790,71 @@ describe("SubscriptionService", () => {
 				);
 			});
 
-			// GAP: if the first cleanup delete fails, the second one never runs and
-			// the PENDING subscription blocks every retry with a 409.
-			it("should still delete the pending subscription when deleting the redemption fails", async () => {
+			it("should still mark the subscription FAILED when releasing the redemption fails", async () => {
+				vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 				arrangeHappyPath();
 				payment.createCustomer.mockRejectedValue(new BadRequestException("Invalid CPF"));
 				db.on("delete", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
 
-				await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
+				// the original error must win over the cleanup failure
+				await expect(
+					service.createSubscription(buildUser(), buildPayload()),
+				).rejects.toBeInstanceOf(BadRequestException);
 
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(1);
+				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				const [update] = db.ran("update", subscriptionTable);
+				expect(update?.set).toEqual({ status: "FAILED" });
 			});
 
-			// GAP: same masking when the subscription delete is the one that fails.
-			it("should rethrow the Asaas error when deleting the subscription fails during cleanup", async () => {
-				arrangeHappyPath();
+			describe("when marking the subscription FAILED fails during cleanup", () => {
 				const asaasFailure = new BadGatewayException("Payment provider error");
-				payment.createSubscription.mockRejectedValue(asaasFailure);
-				db.on("delete", subscriptionTable).mockRejectedValue(new Error("connection terminated"));
+				let errorLog: MockInstance<Logger["error"]>;
 
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(
-					asaasFailure,
-				);
+				beforeEach(() => {
+					errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
+					arrangeHappyPath();
+					arrangePromo();
+					payment.createSubscription.mockRejectedValue(asaasFailure);
+					db.on("update", subscriptionTable)
+						.mockResolvedValueOnce([]) // stores the customer id
+						.mockRejectedValueOnce(new Error("connection terminated")); // the FAILED mark
+				});
+
+				afterEach(() => {
+					vi.restoreAllMocks();
+				});
+
+				it("should rethrow the Asaas error when marking the subscription FAILED fails during cleanup", async () => {
+					await expect(
+						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+					).rejects.toBe(asaasFailure);
+				});
+
+				it("should still release the redemption when marking the subscription FAILED fails", async () => {
+					await service
+						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
+						.catch(() => undefined);
+
+					expect(whereParams(db.ran("delete", promoCodeRedemptions)[0])).toEqual([
+						SUBSCRIPTION_ID,
+						"PENDING",
+					]);
+				});
+
+				it("should log the cleanup failure with the subscription id", async () => {
+					await service
+						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
+						.catch(() => undefined);
+
+					const message = errorLog.mock.calls[0]?.join(" ");
+					expect(message).toContain(SUBSCRIPTION_ID);
+					expect(message).toContain("connection terminated");
+				});
 			});
 		});
 
 		describe("null objects", () => {
-			// GAP: when the insert returns no row, the flow still reaches Asaas and
-			// creates a customer before crashing on `newSubscription.id`.
+			// An insert that returns no row stops the flow before anything reaches Asaas.
 			it("should not create an Asaas customer when the insert returns no row", async () => {
 				arrangeHappyPath();
 				db.on("insert", subscriptionTable).mockResolvedValue([]);
@@ -1625,7 +1884,7 @@ describe("SubscriptionService", () => {
 				expect(payment.createSubscription).not.toHaveBeenCalled();
 			});
 
-			// GAP: a customer without an id is stored and billed as `undefined`.
+			// A customer without an id is never stored nor billed.
 			it.each([
 				["has no id", { ...buildAsaasCustomer(), id: undefined }],
 				["is null", null],
@@ -1641,8 +1900,7 @@ describe("SubscriptionService", () => {
 				},
 			);
 
-			// GAP: a subscription without an id is "stored" as undefined and reported
-			// to the client as a success.
+			// A subscription without an id is never stored nor reported as a success.
 			it("should reject when the Asaas subscription has no id", async () => {
 				arrangeHappyPath();
 				payment.createSubscription.mockResolvedValue({
@@ -1680,7 +1938,9 @@ describe("SubscriptionService", () => {
 					const ofUser = rows.filter((row) => params.includes(row.user_id));
 					return query.limit === 1
 						? ofUser.filter((row) => row.customerId !== null)
-						: ofUser.filter((row) => params.includes(row.plan_id));
+						: ofUser.filter(
+								(row) => params.includes(row.plan_id) && !params.includes(row.status ?? ""),
+							);
 				});
 				db.on("insert", subscriptionTable).mockImplementation(async (query) => {
 					const values = query.values as { user_id: string; plan_id: string };
@@ -1732,10 +1992,14 @@ describe("SubscriptionService", () => {
 			/**
 			 * Makes the fake promo tables behave like Postgres: `select ... for
 			 * update` on the code waits until the transaction holding the row ends,
-			 * and a redemption only counts once its transaction commits.
+			 * and a redemption only counts once its transaction commits. Like the
+			 * real count, a PENDING reservation only counts when it was made after
+			 * the cutoff bound in the query (the reservation window).
 			 */
 			const arrangeLockedPromo = (overrides: Partial<PromoRow> = {}) => {
 				const state = { redeemed: 0 };
+				// When each committed (PENDING) reservation was made.
+				const reservedAt: number[] = [];
 				const pendingByTransaction = new Map<number, number>();
 				const releaseByTransaction = new Map<number, () => void>();
 				let rowLock: Promise<void> = Promise.resolve();
@@ -1751,12 +2015,15 @@ describe("SubscriptionService", () => {
 					}
 					return [buildPromo(overrides)];
 				});
-				db.on("select", promoCodeRedemptions).mockImplementation(async (query) => [
-					{ count: state.redeemed + (pendingByTransaction.get(query.transactionId ?? -1) ?? 0) },
-				]);
+				db.on("select", promoCodeRedemptions).mockImplementation(async (query) => {
+					const reservedSince = reservationCutoffOf(query);
+					const live = reservedAt.filter((time) => time > reservedSince).length;
+					return [{ count: live + (pendingByTransaction.get(query.transactionId ?? -1) ?? 0) }];
+				});
 				db.on("insert", promoCodeRedemptions).mockImplementation(async (query) => {
 					if (query.transactionId === undefined) {
 						state.redeemed += 1;
+						reservedAt.push(Date.now());
 					} else {
 						pendingByTransaction.set(
 							query.transactionId,
@@ -1767,6 +2034,7 @@ describe("SubscriptionService", () => {
 				});
 				db.on("delete", promoCodeRedemptions).mockImplementation(async () => {
 					state.redeemed = Math.max(0, state.redeemed - 1);
+					reservedAt.pop();
 					return [];
 				});
 				db.onTransactionEnd((transactionId) => {
@@ -1776,7 +2044,11 @@ describe("SubscriptionService", () => {
 							query.operation === "insert" &&
 							query.table === getTableName(promoCodeRedemptions),
 					);
-					if (committed) state.redeemed += pendingByTransaction.get(transactionId) ?? 0;
+					if (committed) {
+						const reserved = pendingByTransaction.get(transactionId) ?? 0;
+						state.redeemed += reserved;
+						for (let i = 0; i < reserved; i++) reservedAt.push(Date.now());
+					}
 					pendingByTransaction.delete(transactionId);
 					releaseByTransaction.get(transactionId)?.();
 				});
@@ -1864,10 +2136,11 @@ describe("SubscriptionService", () => {
 					service.createSubscription(buildUser(), buildPayload()),
 				]);
 
-				// The loser must not run the cleanup and delete the winner's row.
+				// The loser must not run the cleanup and mark the winner's row FAILED.
 				expect(rows).toHaveLength(1);
 				expect(rows[0]?.asaasSubscriptionId).toBe("sub_fake_1");
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				expect(rows[0]?.status).toBe("PENDING");
+				expect(failedMarks()).toHaveLength(0);
 			});
 
 			it("should create a single Asaas customer when two requests for different plans run at the same time", async () => {
@@ -1958,8 +2231,24 @@ describe("SubscriptionService", () => {
 				expect(promo.redeemed).toBe(1);
 			});
 
-			// GAP: an intent that is never paid stays PENDING forever. Nothing expires
-			// or cancels it, so its redemption keeps holding a slot of the code.
+			it("should keep the last redemption reserved while the unpaid intent is inside the window", async () => {
+				arrangeHappyPath();
+				arrangeStatefulSubscriptions();
+				arrangeLockedPromo({ maxRedemptionsGlobal: 1 });
+				arrangeAnyUser();
+				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+
+				vi.setSystemTime(new Date(NOW.getTime() + PROMO_RESERVATION_MS - 1));
+
+				await expect(
+					service.createSubscription(
+						buildUser({ id: PROMO_ID }),
+						buildPayload({ discountCode: "FAKE10" }),
+					),
+				).rejects.toThrow("Maximum global request for this code");
+			});
+
+			// An unpaid intent only holds its promo slot for PROMO_RESERVATION_MS.
 			it("should not let an unpaid intent hold the last redemption forever", async () => {
 				arrangeHappyPath();
 				arrangeStatefulSubscriptions();
@@ -1977,11 +2266,15 @@ describe("SubscriptionService", () => {
 				).resolves.toBeDefined();
 			});
 
-			// GAP: same dead end for the user: an unpaid intent blocks every new
-			// attempt with a 409, even a month later, and the payment link is gone.
+			// An unpaid intent no longer blocks the user: MrBeliarge cleans it up.
 			it("should let the user try again when the previous intent was never paid", async () => {
 				arrangeHappyPath();
-				arrangeStatefulSubscriptions();
+				const rows = arrangeStatefulSubscriptions();
+				// What MrBeliargeService does for an unpaid intent: removes it.
+				beliarge.cleanPreviousSub.mockImplementation(async (previous) => {
+					rows.splice(rows.indexOf(previous), 1);
+					return CLEANUP_STATUS_ENUM.CLEANED;
+				});
 				await service.createSubscription(buildUser(), buildPayload());
 
 				vi.setSystemTime(new Date(NOW.getTime() + 30 * 24 * 60 * 60 * 1000));
@@ -1991,10 +2284,11 @@ describe("SubscriptionService", () => {
 				).resolves.toBeDefined();
 			});
 
-			// GAP: the payment webhook can activate the subscription while this
-			// request is still running. If a later step then fails, the cleanup
-			// deletes a subscription the user has already paid for.
-			it("should not delete a subscription that was paid while the request was still running", async () => {
+			// The payment webhook can activate the subscription while this request
+			// is still running. If a later step then fails, the subscription the
+			// user already paid for must be left alone.
+			it("should not touch a subscription that was paid while the request was still running", async () => {
+				vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 				arrangeHappyPath();
 				let status: SubscriptionRow["status"] = "PENDING";
 				payment.createSubscription.mockImplementation(async () => {
@@ -2010,12 +2304,55 @@ describe("SubscriptionService", () => {
 
 				expect(status).toBe("ACTIVE");
 				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				expect(failedMarks()).toHaveLength(0);
+				vi.restoreAllMocks();
 			});
 		});
 	});
 
+	describe("linkAsaasSubscription", () => {
+		it("should store the Asaas id and return true when the subscription has none", async () => {
+			db.on("update", subscriptionTable).mockResolvedValue([{ id: SUBSCRIPTION_ID }]);
+
+			await expect(service.linkAsaasSubscription(SUBSCRIPTION_ID, "sub_fake_1")).resolves.toBe(
+				true,
+			);
+
+			const [update] = db.ran("update", subscriptionTable);
+			expect(update?.set).toEqual({ asaasSubscriptionId: "sub_fake_1" });
+		});
+
+		it("should only update the given subscription while it has no Asaas id", async () => {
+			db.on("update", subscriptionTable).mockResolvedValue([{ id: SUBSCRIPTION_ID }]);
+
+			await service.linkAsaasSubscription(SUBSCRIPTION_ID, "sub_fake_1");
+
+			const [update] = db.ran("update", subscriptionTable);
+			expect(whereParams(update)).toEqual([SUBSCRIPTION_ID]);
+			expect(update?.where && dialect.sqlToQuery(update.where).sql).toContain(
+				'"subscriptions"."asaas_subscription_id" is null',
+			);
+		});
+
+		it("should return false when the subscription is gone or already linked", async () => {
+			db.on("update", subscriptionTable).mockResolvedValue([]);
+
+			await expect(service.linkAsaasSubscription(SUBSCRIPTION_ID, "sub_fake_1")).resolves.toBe(
+				false,
+			);
+		});
+
+		it("should propagate the error when the update fails", async () => {
+			db.on("update", subscriptionTable).mockRejectedValue(new Error("connection terminated"));
+
+			await expect(service.linkAsaasSubscription(SUBSCRIPTION_ID, "sub_fake_1")).rejects.toThrow(
+				"connection terminated",
+			);
+		});
+	});
+
 	describe("activateFromPayment", () => {
-		const arrangeActivation = (plan: PlanRow | undefined = buildPlan()) => {
+		const arrangeActivation =(plan: PlanRow | undefined = buildPlan()) => {
 			db.on("update", subscriptionTable).mockResolvedValue([
 				buildSubscriptionRow({ status: "ACTIVE" }),
 			]);
@@ -2137,7 +2474,7 @@ describe("SubscriptionService", () => {
 			expect(db.ran("update", userTable)).toHaveLength(0);
 		});
 
-		// GAP: subscribedAt is set when the intent is created, not when it is paid.
+		// subscribedAt is the activation time, not the creation of the intent.
 		it("should set subscribedAt to the activation time", async () => {
 			arrangeActivation();
 

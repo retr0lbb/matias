@@ -1,12 +1,17 @@
 import {
+	BadGatewayException,
 	BadRequestException,
 	ConflictException,
+	forwardRef,
+	Inject,
 	Injectable,
 	InternalServerErrorException,
+	Logger,
+	ServiceUnavailableException,
 	UnauthorizedException,
 } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, count, eq, inArray, isNotNull, isNull, not } from "drizzle-orm";
+import { and, count, eq, gt, inArray, isNotNull, isNull, not, or, type SQL } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { paymentTables } from "../db/schemas/payments.js";
 import { planTable } from "../db/schemas/plans.js";
@@ -16,10 +21,20 @@ import { subscriptionTable } from "../db/schemas/subscriptions.js";
 import { User, userTable } from "../db/schemas/user.js";
 import type { AsaasCycle } from "../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../payment/payment.service.js";
+import {
+	CLEANUP_STATUS_ENUM,
+	MrBeliargeService,
+} from "../shared/crons/mr_beliarge/beliarge.service.js";
 import { SubscribeDTO } from "./dto/create-subscription.dto.js";
 import { type AsaasCharge, toPaymentRow } from "./payment-record.js";
 import { discountedPrice, MIN_CHARGE_CENTS, toAsaasDiscount } from "./promo-discount.js";
 import { matchSubscription } from "./subscription-match.js";
+
+/**
+ * How long an unpaid intent keeps its promo-code reservation. After that its
+ * PENDING redemption no longer counts against the limits of the code.
+ */
+export const PROMO_RESERVATION_MS = 24 * 60 * 60 * 1000;
 
 // plans.billing_interval -> Asaas cycle. "MONTLY" is how the current Pro plan
 // row is spelled in the database.
@@ -34,9 +49,14 @@ const ASAAS_CYCLE_BY_INTERVAL: Record<string, AsaasCycle | undefined> = {
 
 @Injectable()
 export class SubscriptionService {
+	private readonly logger = new Logger(SubscriptionService.name);
+
 	constructor(
 		@InjectDrizzle() private readonly db: NodePgDatabase,
 		private readonly paymentService: PaymentService,
+		// MrBeliargeService also injects this service, so both sides use forwardRef.
+		@Inject(forwardRef(() => MrBeliargeService))
+		private readonly beliarge: MrBeliargeService,
 	) {}
 
 	async createSubscription(user: User, payload: SubscribeDTO) {
@@ -45,7 +65,8 @@ export class SubscriptionService {
 
 		const [plann] = await this.db.select().from(planTable).where(eq(planTable.id, payload.planId));
 
-		if (!plann || plann.is_active === false) {
+		// is_active null is hidden by listPlans too; below the minimum Asaas refuses the charge.
+		if (!plann || plann.is_active !== true || plann.price < MIN_CHARGE_CENTS) {
 			throw new BadRequestException("Cannot subscribe to this plan");
 		}
 
@@ -62,11 +83,22 @@ export class SubscriptionService {
 					eq(subscriptionTable.plan_id, payload.planId),
 					eq(subscriptionTable.user_id, user.id),
 					not(eq(subscriptionTable.status, "INACTIVE")),
+					not(eq(subscriptionTable.status, "FAILED")),
 				),
 			);
 
 		if (hasAlreadyASubscription) {
-			throw new ConflictException("Subscription already exists"); //tratar melhor esse erro
+			const cleanupStatus =
+				hasAlreadyASubscription.status === "PENDING" || hasAlreadyASubscription.status === "FAILED"
+					? await this.beliarge.cleanPreviousSub(hasAlreadyASubscription)
+					: CLEANUP_STATUS_ENUM.UNRESOLVED;
+
+			if (cleanupStatus === CLEANUP_STATUS_ENUM.UNRESOLVED)
+				throw new ConflictException("Subscription already exists"); //tratar melhor esse erro
+
+			if (cleanupStatus === CLEANUP_STATUS_ENUM.PAID) {
+				throw new BadRequestException("Subscription Already paid");
+			}
 		}
 
 		const discountCode = payload.discountCode?.trim().toUpperCase() || undefined;
@@ -80,6 +112,8 @@ export class SubscriptionService {
 						status: "PENDING",
 					})
 					.returning();
+
+				if (!newSubscription) throw new Error("Failed to save subscription Intent");
 
 				if (!discountCode) return { newSubscription, promo: null };
 
@@ -122,7 +156,7 @@ export class SubscriptionService {
 						.where(
 							and(
 								eq(promoCodeRedemptions.promoCodeId, coupon.id),
-								inArray(promoCodeRedemptions.status, ["PENDING", "APPLIED"]),
+								countsAgainstLimits(),
 							),
 						);
 
@@ -139,7 +173,7 @@ export class SubscriptionService {
 							and(
 								eq(promoCodeRedemptions.promoCodeId, coupon.id),
 								eq(promoCodeRedemptions.userId, user.id),
-								inArray(promoCodeRedemptions.status, ["PENDING", "APPLIED"]),
+								countsAgainstLimits(),
 							),
 						);
 
@@ -174,26 +208,47 @@ export class SubscriptionService {
 				throw error;
 			});
 
+		// Set once Asaas created the subscription: from then on Asaas bills it, so
+		// a local failure must not end the intent nor release its redemption.
+		let createdOnAsaasId: string | undefined;
+		// Set when Asaas did not answer the subscription creation: it may exist.
+		let asaasOutcomeUnknown = false;
+
 		try {
 			const customerId = await this.resolveCustomerId(foundUser, payload);
+
+			if (!customerId) {
+				throw new Error("No customer provided");
+			}
 
 			await this.db
 				.update(subscriptionTable)
 				.set({ customerId })
 				.where(eq(subscriptionTable.id, newSubscription.id));
 
-			const asaasSubscription = await this.paymentService.createSubscription({
-				customer: customerId,
-				billingType: payload.paymentMethod,
-				value: plann.price / 100, // plan price is stored in cents
-				nextDueDate: new Date().toISOString().slice(0, 10),
-				cycle,
-				description: plann.name,
-				externalReference: newSubscription.id,
-				// The value stays the full price: Asaas applies the discount to each
-				// charge until endDiscountIfExhausted removes it.
-				...(promo ? { discount: promo.discount } : {}),
-			});
+			const asaasSubscription = await this.paymentService
+				.createSubscription({
+					customer: customerId,
+					billingType: payload.paymentMethod,
+					value: plann.price / 100, // plan price is stored in cents
+					nextDueDate: new Date().toISOString().slice(0, 10),
+					cycle,
+					description: plann.name,
+					externalReference: newSubscription.id,
+					// The value stays the full price: Asaas applies the discount to each
+					// charge until endDiscountIfExhausted removes it.
+					...(promo ? { discount: promo.discount } : {}),
+				})
+				.catch((error: unknown) => {
+					// No answer (timeout, network): Asaas may have created it anyway.
+					if (error instanceof ServiceUnavailableException) asaasOutcomeUnknown = true;
+					throw error;
+				});
+
+			if (!asaasSubscription || !asaasSubscription.id) {
+				throw new Error("Asaas failed to create subscription");
+			}
+			createdOnAsaasId = asaasSubscription.id;
 
 			await this.db
 				.update(subscriptionTable)
@@ -223,25 +278,62 @@ export class SubscriptionService {
 				discountedCycles: promo?.cycles ?? null,
 			};
 		} catch (error) {
-			// Nothing was charged: drop the intent so the user can try again.
-			await this.db
-				.delete(promoCodeRedemptions)
-				.where(
-					and(
-						eq(promoCodeRedemptions.subscriptionId, newSubscription.id),
-						eq(subscriptionTable.status, "PENDING"),
-					),
+			if (createdOnAsaasId) {
+				// Left PENDING without its Asaas id: CountOlaf finds it on Asaas by
+				// its externalReference and links it.
+				this.logger.error(
+					`Subscription ${newSubscription.id} exists on Asaas as ${createdOnAsaasId} but could not be stored locally; left PENDING for CountOlaf`,
 				);
+				throw error;
+			}
+
+			if (asaasOutcomeUnknown) {
+				// Left PENDING: MrBeliarge (on a retry) and CountOlaf look it up on
+				// Asaas by its externalReference, then link it or end it.
+				this.logger.error(
+					`Asaas did not answer the creation of subscription ${newSubscription.id}; left PENDING for CountOlaf`,
+				);
+				throw error;
+			}
+
+			await this.cleanUpFailedIntent(newSubscription.id);
+			throw error;
+		}
+	}
+
+	/**
+	 * Marks a PENDING intent FAILED and releases its reserved promo code. Never
+	 * throws: it runs while handling another error, which is the one the caller
+	 * must see. Each step runs even when the other one fails; a step that fails
+	 * is logged and left to the crons (CountOlaf / MrBeliarge).
+	 */
+	private async cleanUpFailedIntent(subscriptionId: string): Promise<void> {
+		try {
 			await this.db
 				.update(subscriptionTable)
 				.set({ status: "FAILED" })
 				.where(
+					and(eq(subscriptionTable.id, subscriptionId), eq(subscriptionTable.status, "PENDING")),
+				);
+		} catch (cleanupError) {
+			this.logger.error(
+				`Could not mark subscription ${subscriptionId} FAILED: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+			);
+		}
+
+		try {
+			await this.db
+				.delete(promoCodeRedemptions)
+				.where(
 					and(
-						eq(subscriptionTable.id, newSubscription.id),
-						eq(subscriptionTable.status, "PENDING"),
+						eq(promoCodeRedemptions.subscriptionId, subscriptionId),
+						eq(promoCodeRedemptions.status, "PENDING"),
 					),
 				);
-			throw error;
+		} catch (cleanupError) {
+			this.logger.error(
+				`Could not release the promo code of subscription ${subscriptionId}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+			);
 		}
 	}
 
@@ -279,7 +371,26 @@ export class SubscriptionService {
 			externalReference: user.id,
 		});
 
+		if (!user || !user.id) {
+			throw new Error("Asaas Failed to create customer");
+		}
+
 		return customer.id;
+	}
+
+	/**
+	 * Stores the Asaas subscription id on a local subscription that has none
+	 * (an orphan left by a failed createSubscription). Returns false when the
+	 * row is gone or already has an Asaas id.
+	 */
+	async linkAsaasSubscription(id: string, asaasSubscriptionId: string): Promise<boolean> {
+		const linked = await this.db
+			.update(subscriptionTable)
+			.set({ asaasSubscriptionId })
+			.where(and(eq(subscriptionTable.id, id), isNull(subscriptionTable.asaasSubscriptionId)))
+			.returning({ id: subscriptionTable.id });
+
+		return linked.length > 0;
 	}
 
 	/**
@@ -473,8 +584,29 @@ export class SubscriptionService {
 	}
 }
 
+const LIVE_SUBSCRIPTION_INDEX = "one_live_subscription_per_user";
+
+/** A unique violation of the one-live-subscription-per-user index. */
 function isUniqueViolation(error: unknown): boolean {
-	const err = error as { code?: string; cause?: { code?: string } };
+	type PgError = { code?: string; constraint?: string };
+	const err = error as PgError & { cause?: PgError };
 	// dependendo da versão do Drizzle, o erro do pg vem em `cause`
-	return err?.code === "23505" || err?.cause?.code === "23505";
+	return [err, err?.cause].some(
+		(candidate) => candidate?.code === "23505" && candidate.constraint === LIVE_SUBSCRIPTION_INDEX,
+	);
+}
+
+/**
+ * Redemptions that hold a slot of a promo code: APPLIED ones, and PENDING ones
+ * reserved inside the reservation window (a row without created_at counts).
+ */
+function countsAgainstLimits(): SQL | undefined {
+	const reservedSince = new Date(Date.now() - PROMO_RESERVATION_MS);
+	return or(
+		eq(promoCodeRedemptions.status, "APPLIED"),
+		and(
+			eq(promoCodeRedemptions.status, "PENDING"),
+			or(isNull(promoCodeRedemptions.createdAt), gt(promoCodeRedemptions.createdAt, reservedSince)),
+		),
+	);
 }

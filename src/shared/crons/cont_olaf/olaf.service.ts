@@ -3,6 +3,7 @@ import { InjectDrizzle } from "@nestjs/drizzle";
 import { inArray } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { subscriptionTable } from "../../../db/schemas/subscriptions.js";
+import type { AsaasSubscription } from "../../../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../../../payment/payment.service.js";
 import { PaymentRecordService } from "../../../subscription/payment-record.service.js";
 import { SubscriptionService } from "../../../subscription/subscription.service.js";
@@ -14,9 +15,10 @@ export const NOT_ON_ASAAS_REASON = "OLAF_NOT_ON_ASAAS";
 
 export interface LiveSubscription {
 	id: string;
-	status: "PENDING" | "ACTIVE" | "EXPIRED" | "INACTIVE" | null;
+	status: "PENDING" | "ACTIVE" | "EXPIRED" | "INACTIVE" | "FAILED" | null;
 	asaasSubscriptionId: string | null;
 	subscribedAt: Date | null;
+	createdAt: Date;
 }
 
 export interface OlafSummary {
@@ -50,9 +52,10 @@ export class CountOlafService {
 				status: subscriptionTable.status,
 				asaasSubscriptionId: subscriptionTable.asaasSubscriptionId,
 				subscribedAt: subscriptionTable.subscribedAt,
+				createdAt: subscriptionTable.createdAt,
 			})
 			.from(subscriptionTable)
-			.where(inArray(subscriptionTable.status, ["PENDING", "ACTIVE", "EXPIRED"]));
+			.where(inArray(subscriptionTable.status, ["PENDING", "ACTIVE", "EXPIRED", "FAILED"]));
 	}
 
 	/**
@@ -88,20 +91,32 @@ export class CountOlafService {
 		now: Date,
 		summary: OlafSummary,
 	): Promise<void> {
-		const { id, asaasSubscriptionId } = subscription;
+		const { id } = subscription;
+		let { asaasSubscriptionId } = subscription;
+		let remote: AsaasSubscription | null;
 
 		if (!asaasSubscriptionId) {
-			const createdAt = subscription.subscribedAt?.getTime();
 			const isStaleOrphan =
 				subscription.status === "PENDING" &&
-				createdAt !== undefined &&
-				now.getTime() - createdAt > ORPHAN_AFTER_MS;
+				now.getTime() - subscription.createdAt.getTime() > ORPHAN_AFTER_MS;
+			if (!isStaleOrphan) return;
 
-			if (isStaleOrphan) await this.end(id, null, NOT_ON_ASAAS_REASON, summary);
-			return;
+			// createSubscription may have created it on Asaas and then failed to
+			// store the id: Asaas knows it by our id.
+			remote = await this.paymentService.findSubscriptionByExternalReference(id);
+			if (!remote) {
+				await this.end(id, null, NOT_ON_ASAAS_REASON, summary);
+				return;
+			}
+
+			asaasSubscriptionId = remote.id;
+			if (await this.subscriptionService.linkAsaasSubscription(id, asaasSubscriptionId)) {
+				this.logger.warn(`Subscription ${id} linked to Asaas ${asaasSubscriptionId}: orphan`);
+			}
+		} else {
+			remote = await this.paymentService.findSubscription(asaasSubscriptionId);
 		}
 
-		const remote = await this.paymentService.findSubscription(asaasSubscriptionId);
 		if (!remote || remote.deleted) {
 			await this.end(id, asaasSubscriptionId, NOT_ON_ASAAS_REASON, summary);
 			return;

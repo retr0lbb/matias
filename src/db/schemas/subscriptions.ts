@@ -23,6 +23,7 @@ export const subscriptionTable = pgTable(
 			.notNull(),
 		status: subscriptionsTableStatus().default("PENDING"),
 		subscribedAt: timestamp("subscribed_at"),
+		createdAt: timestamp("created_at").defaultNow().notNull(),
 		cancelledAt: timestamp("cancelled_at"),
 		cancelReason: text("cancel_reason"),
 		customerId: varchar(), // Asaas customer id (cus_...); null until the customer is created

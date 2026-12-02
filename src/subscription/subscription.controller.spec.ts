@@ -52,6 +52,7 @@ const buildSubscribeResult = (): SubscribeResult => ({
 	originalPrice: 2990,
 	discountedPrice: null,
 	discountedCycles: null,
+	createdAt: new Date(),
 });
 
 const buildPlans = (): PlanList => [

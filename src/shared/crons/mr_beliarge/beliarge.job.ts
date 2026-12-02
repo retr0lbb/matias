@@ -22,9 +22,7 @@ export class MrBeliargeJob {
 			const { checked, deactivated, failed } = await this.beliargeService.run();
 			this.logger.log(`Checked ${checked}, deactivated ${deactivated}, failed ${failed}`);
 		} catch (error) {
-			this.logger.error(
-				`Run failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			this.logger.error(`Run failed: ${error instanceof Error ? error.message : String(error)}`);
 		} finally {
 			this.running = false;
 		}

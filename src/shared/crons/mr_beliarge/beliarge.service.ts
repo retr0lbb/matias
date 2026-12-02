@@ -1,9 +1,10 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { forwardRef, Inject, Injectable, Logger } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, eq, inArray, lt, min } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { paymentTables } from "../../../db/schemas/payments.js";
-import { subscriptionTable } from "../../../db/schemas/subscriptions.js";
+import type { AsaasSubscription } from "../../../payment/dto/asaas-subscription.dto.js";
+import { Subscription, subscriptionTable } from "../../../db/schemas/subscriptions.js";
 import { PaymentService } from "../../../payment/payment.service.js";
 import { SubscriptionService } from "../../../subscription/subscription.service.js";
 
@@ -24,6 +25,14 @@ export interface BeliargeSummary {
 	failed: number;
 }
 
+export enum CLEANUP_STATUS_ENUM {
+	CLEANED,
+	PAID,
+	UNRESOLVED,
+}
+
+const PAID_STATUSES = new Set<string>(["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"]);
+
 /**
  * The last `due_date` (`YYYY-MM-DD`, in São Paulo time) still inside the grace
  * period: a charge due before it has been overdue for more than GRACE_DAYS.
@@ -42,10 +51,13 @@ export function graceCutoff(now: Date): string {
 @Injectable()
 export class MrBeliargeService {
 	private readonly logger = new Logger(MrBeliargeService.name);
+	private static readonly ORPHAN_MIN_AGE_MS = 5 * 60 * 1000;
 
 	constructor(
 		@InjectDrizzle() private readonly db: NodePgDatabase,
 		private readonly paymentService: PaymentService,
+		// SubscriptionService also injects this service, so both sides use forwardRef.
+		@Inject(forwardRef(() => SubscriptionService))
 		private readonly subscriptionService: SubscriptionService,
 	) {}
 
@@ -108,5 +120,83 @@ export class MrBeliargeService {
 		}
 
 		return summary;
+	}
+
+	async cleanPreviousSub(sub: Subscription): Promise<CLEANUP_STATUS_ENUM> {
+		let asaasSubscriptionId = sub.asaasSubscriptionId;
+		let remote: AsaasSubscription | null;
+
+		if (!asaasSubscriptionId) {
+			const age = Date.now() - sub.createdAt.getTime();
+			if (age < MrBeliargeService.ORPHAN_MIN_AGE_MS) {
+				return CLEANUP_STATUS_ENUM.UNRESOLVED;
+			}
+
+			// createSubscription may have created it on Asaas and then failed to
+			// store the id: deleting it now would leave a billable orphan.
+			remote = await this.paymentService.findSubscriptionByExternalReference(sub.id);
+			if (!remote) {
+				return (await this.deletePendingLocal(sub))
+					? CLEANUP_STATUS_ENUM.CLEANED
+					: this.resolveLostRace(sub);
+			}
+
+			asaasSubscriptionId = remote.id;
+			await this.subscriptionService.linkAsaasSubscription(sub.id, asaasSubscriptionId);
+		} else {
+			remote = await this.paymentService.findSubscription(asaasSubscriptionId);
+			if (remote === null || remote === undefined) {
+				return (await this.deletePendingLocal(sub))
+					? CLEANUP_STATUS_ENUM.CLEANED
+					: this.resolveLostRace(sub);
+			}
+		}
+
+		const payments = await this.paymentService.listSubscriptionPayments(asaasSubscriptionId);
+
+		if (payments.some((p) => PAID_STATUSES.has(p.status))) {
+			const activated = await this.subscriptionService.activateFromPayment(
+				remote.externalReference,
+				asaasSubscriptionId,
+			);
+
+			return activated ? CLEANUP_STATUS_ENUM.PAID : this.resolveLostRace(sub);
+		}
+
+		this.logger.log(`Subscription ${sub.id} has no paid charge, cancelling`);
+
+		const removed = await this.db.transaction(async (tx) => {
+			const deleted = await tx
+				.delete(subscriptionTable)
+				.where(and(eq(subscriptionTable.id, sub.id), eq(subscriptionTable.status, "PENDING")))
+				.returning({ id: subscriptionTable.id });
+
+			if (deleted.length === 0) return false;
+
+			await this.paymentService.deactivateSubscription(asaasSubscriptionId);
+			return true;
+		});
+
+		return removed ? CLEANUP_STATUS_ENUM.CLEANED : this.resolveLostRace(sub);
+	}
+
+	private async deletePendingLocal(sub: Subscription): Promise<boolean> {
+		const deleted = await this.db
+			.delete(subscriptionTable)
+			.where(and(eq(subscriptionTable.id, sub.id), eq(subscriptionTable.status, "PENDING")))
+			.returning({ id: subscriptionTable.id });
+
+		return deleted.length > 0;
+	}
+
+	private async resolveLostRace(sub: Subscription): Promise<CLEANUP_STATUS_ENUM> {
+		const [current] = await this.db
+			.select({ status: subscriptionTable.status })
+			.from(subscriptionTable)
+			.where(eq(subscriptionTable.id, sub.id))
+			.limit(1);
+
+		if (!current) return CLEANUP_STATUS_ENUM.CLEANED; // someone else already removed it
+		return current.status === "ACTIVE" ? CLEANUP_STATUS_ENUM.PAID : CLEANUP_STATUS_ENUM.UNRESOLVED;
 	}
 }

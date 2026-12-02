@@ -1,0 +1,6 @@
+ALTER TYPE "subscription_status" ADD VALUE 'FAILED';--> statement-breakpoint
+ALTER TABLE "subscriptions" ADD COLUMN "created_at" timestamp DEFAULT now() NOT NULL;--> statement-breakpoint
+ALTER TABLE "subscriptions" ALTER COLUMN "subscribed_at" DROP DEFAULT;--> statement-breakpoint
+ALTER TABLE "promo_code_redemption" DROP CONSTRAINT "promo_code_redemption_promo_code_id_promo_codes_id_fkey", ADD CONSTRAINT "promo_code_redemption_promo_code_id_promo_codes_id_fkey" FOREIGN KEY ("promo_code_id") REFERENCES "promo_codes"("id") ON DELETE CASCADE;--> statement-breakpoint
+ALTER TABLE "promo_code_redemption" DROP CONSTRAINT "promo_code_redemption_user_id_users_id_fkey", ADD CONSTRAINT "promo_code_redemption_user_id_users_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users"("id") ON DELETE CASCADE;--> statement-breakpoint
+ALTER TABLE "promo_code_redemption" DROP CONSTRAINT "promo_code_redemption_subscription_id_subscriptions_id_fkey", ADD CONSTRAINT "promo_code_redemption_subscription_id_subscriptions_id_fkey" FOREIGN KEY ("subscription_id") REFERENCES "subscriptions"("id") ON DELETE CASCADE;

@@ -4,7 +4,10 @@ import { Test } from "@nestjs/testing";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { MockedFunction, MockInstance } from "vitest";
-import type { AsaasPayment, AsaasSubscription } from "../../../payment/dto/asaas-subscription.dto.js";
+import type {
+	AsaasPayment,
+	AsaasSubscription,
+} from "../../../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../../../payment/payment.service.js";
 import { PaymentRecordService } from "../../../subscription/payment-record.service.js";
 import { SubscriptionService } from "../../../subscription/subscription.service.js";
@@ -41,6 +44,9 @@ const createDbMock = () => {
 
 const createPaymentServiceMock = () => ({
 	findSubscription: vi.fn() as unknown as MockedFunction<PaymentService["findSubscription"]>,
+	findSubscriptionByExternalReference: vi.fn() as unknown as MockedFunction<
+		PaymentService["findSubscriptionByExternalReference"]
+	>,
 	listSubscriptionPayments: vi.fn() as unknown as MockedFunction<
 		PaymentService["listSubscriptionPayments"]
 	>,
@@ -53,6 +59,9 @@ const createSubscriptionServiceMock = () => ({
 	>,
 	endDiscountIfExhausted: vi.fn() as unknown as MockedFunction<
 		SubscriptionService["endDiscountIfExhausted"]
+	>,
+	linkAsaasSubscription: vi.fn() as unknown as MockedFunction<
+		SubscriptionService["linkAsaasSubscription"]
 	>,
 });
 
@@ -67,8 +76,19 @@ const buildLocal = (overrides: Partial<LiveSubscription> = {}): LiveSubscription
 	status: "ACTIVE",
 	asaasSubscriptionId: ASAAS_ID,
 	subscribedAt: new Date("2026-10-01T12:00:00.000Z"),
+	createdAt: new Date("2026-10-01T11:55:00.000Z"),
 	...overrides,
 });
+
+/** A PENDING row without an Asaas id, older than the orphan threshold. */
+const buildOrphan = (overrides: Partial<LiveSubscription> = {}): LiveSubscription =>
+	buildLocal({
+		status: "PENDING",
+		asaasSubscriptionId: null,
+		subscribedAt: null,
+		createdAt: new Date(NOW.getTime() - ORPHAN_AFTER_MS - 1),
+		...overrides,
+	});
 
 const buildRemote = (overrides: Partial<AsaasSubscription> = {}): AsaasSubscription => ({
 	object: "subscription",
@@ -119,6 +139,8 @@ describe("CountOlafService", () => {
 		errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 
 		paymentService.findSubscription.mockResolvedValue(buildRemote());
+		paymentService.findSubscriptionByExternalReference.mockResolvedValue(null);
+		subscriptionService.linkAsaasSubscription.mockResolvedValue(true);
 		paymentService.listSubscriptionPayments.mockResolvedValue([]);
 		subscriptionService.deactivate.mockResolvedValue(true);
 		subscriptionService.activateFromPayment.mockResolvedValue(true);
@@ -157,7 +179,7 @@ describe("CountOlafService", () => {
 
 			const where = compile(db.chain.where.mock.calls[0]?.[0]);
 			expect(where.sql).toContain('"subscriptions"."status" in');
-			expect(where.params).toEqual(["PENDING", "ACTIVE", "EXPIRED"]);
+			expect(where.params).toEqual(["PENDING", "ACTIVE", "EXPIRED", "FAILED"]);
 		});
 
 		it("should propagate the error when the query fails", async () => {
@@ -188,14 +210,19 @@ describe("CountOlafService", () => {
 		});
 
 		describe("without an Asaas subscription id", () => {
-			it("should deactivate a PENDING subscription older than the orphan threshold", async () => {
-				givenLocal(
-					buildLocal({
-						status: "PENDING",
-						asaasSubscriptionId: null,
-						subscribedAt: new Date(NOW.getTime() - ORPHAN_AFTER_MS - 1),
-					}),
+			it("should look the orphan up on Asaas by its local id", async () => {
+				givenLocal(buildOrphan());
+
+				await service.run(NOW);
+
+				expect(paymentService.findSubscriptionByExternalReference).toHaveBeenCalledExactlyOnceWith(
+					SUBSCRIPTION_ID,
 				);
+				expect(paymentService.findSubscription).not.toHaveBeenCalled();
+			});
+
+			it("should deactivate the orphan when Asaas has no subscription for it", async () => {
+				givenLocal(buildOrphan());
 
 				const summary = await service.run(NOW);
 
@@ -205,7 +232,100 @@ describe("CountOlafService", () => {
 					NOT_ON_ASAAS_REASON,
 				);
 				expect(summary.deactivated).toBe(1);
-				expect(paymentService.findSubscription).not.toHaveBeenCalled();
+				expect(subscriptionService.linkAsaasSubscription).not.toHaveBeenCalled();
+			});
+
+			it("should link the Asaas id when Asaas has a subscription for the orphan", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
+
+				await service.run(NOW);
+
+				expect(subscriptionService.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
+					SUBSCRIPTION_ID,
+					ASAAS_ID,
+				);
+				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(warnLog.mock.calls[0]?.join(" ")).toContain(ASAAS_ID);
+			});
+
+			it("should reconcile the charges of the orphan with the Asaas id it found", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
+				paymentService.listSubscriptionPayments.mockResolvedValue([
+					buildCharge({ status: "RECEIVED" }),
+				]);
+
+				const summary = await service.run(NOW);
+
+				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
+				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+					SUBSCRIPTION_ID,
+					ASAAS_ID,
+				);
+				expect(subscriptionService.endDiscountIfExhausted).toHaveBeenCalledWith(
+					SUBSCRIPTION_ID,
+					ASAAS_ID,
+				);
+				expect(summary.activated).toBe(1);
+			});
+
+			it("should end the orphan with its Asaas id when the subscription it found is not ACTIVE", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(
+					buildRemote({ status: "INACTIVE" }),
+				);
+
+				await service.run(NOW);
+
+				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+					SUBSCRIPTION_ID,
+					ASAAS_ID,
+					"OLAF_ASAAS_INACTIVE",
+				);
+				expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
+			});
+
+			it("should keep reconciling without a warning when the orphan was already linked", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
+				subscriptionService.linkAsaasSubscription.mockResolvedValue(false);
+
+				await service.run(NOW);
+
+				expect(warnLog).not.toHaveBeenCalled();
+				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
+			});
+
+			it("should count a failure without deactivating when the Asaas lookup fails", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockRejectedValue(
+					new BadGatewayException("Payment provider error"),
+				);
+
+				const summary = await service.run(NOW);
+
+				expect(summary.failed).toBe(1);
+				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+			});
+
+			it("should count a failure when linking the Asaas id fails", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
+				subscriptionService.linkAsaasSubscription.mockRejectedValue(new Error("db down"));
+
+				const summary = await service.run(NOW);
+
+				expect(summary.failed).toBe(1);
+				expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
+			});
+
+			it("should measure the orphan age from createdAt when subscribedAt is null", async () => {
+				givenLocal(buildOrphan({ subscribedAt: null }));
+
+				const summary = await service.run(NOW);
+
+				expect(summary.deactivated).toBe(1);
 			});
 
 			it.each([
@@ -213,34 +333,24 @@ describe("CountOlafService", () => {
 				["younger than the threshold", 1000],
 			])("should skip a PENDING subscription %s", async (_label, youngerBy) => {
 				givenLocal(
-					buildLocal({
-						status: "PENDING",
-						asaasSubscriptionId: null,
-						subscribedAt: new Date(NOW.getTime() - ORPHAN_AFTER_MS + youngerBy),
-					}),
+					buildOrphan({ createdAt: new Date(NOW.getTime() - ORPHAN_AFTER_MS + youngerBy) }),
 				);
 
 				const summary = await service.run(NOW);
 
+				expect(paymentService.findSubscriptionByExternalReference).not.toHaveBeenCalled();
 				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
 				expect(summary.deactivated).toBe(0);
 			});
 
-			it("should skip a PENDING subscription with no subscribedAt", async () => {
-				givenLocal(buildLocal({ status: "PENDING", asaasSubscriptionId: null, subscribedAt: null }));
-
-				await service.run(NOW);
-
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
-			});
-
-			it.each(["ACTIVE", "EXPIRED"] as const)(
+			it.each(["ACTIVE", "EXPIRED", "FAILED"] as const)(
 				"should skip a %s subscription",
 				async (status) => {
-					givenLocal(buildLocal({ status, asaasSubscriptionId: null }));
+					givenLocal(buildOrphan({ status }));
 
 					await service.run(NOW);
 
+					expect(paymentService.findSubscriptionByExternalReference).not.toHaveBeenCalled();
 					expect(subscriptionService.deactivate).not.toHaveBeenCalled();
 					expect(paymentService.findSubscription).not.toHaveBeenCalled();
 				},
@@ -432,7 +542,8 @@ describe("CountOlafService", () => {
 
 				const recorded = paymentRecords.recordFromWebhook.mock.invocationCallOrder[0] ?? 0;
 				const activated = subscriptionService.activateFromPayment.mock.invocationCallOrder[0] ?? 0;
-				const discount = subscriptionService.endDiscountIfExhausted.mock.invocationCallOrder[0] ?? 0;
+				const discount =
+					subscriptionService.endDiscountIfExhausted.mock.invocationCallOrder[0] ?? 0;
 				expect(recorded).toBeLessThan(activated);
 				expect(activated).toBeLessThan(discount);
 			});
@@ -549,13 +660,7 @@ describe("CountOlafService", () => {
 		it("should use the current time when no date is given", async () => {
 			vi.useFakeTimers();
 			vi.setSystemTime(NOW);
-			givenLocal(
-				buildLocal({
-					status: "PENDING",
-					asaasSubscriptionId: null,
-					subscribedAt: new Date(NOW.getTime() - ORPHAN_AFTER_MS - 1),
-				}),
-			);
+			givenLocal(buildOrphan());
 
 			await service.run();
 

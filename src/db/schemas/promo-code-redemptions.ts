@@ -12,13 +12,15 @@ export const promoCodeRedemptionEnum = pgEnum("promo_code_redemption_status_enum
 export const promoCodeRedemptions = pgTable("promo_code_redemption", {
 	id: uuid().primaryKey().defaultRandom(),
 	promoCodeId: uuid("promo_code_id")
-		.references(() => promoCodesTable.id)
+		.references(() => promoCodesTable.id, { onDelete: "cascade" })
 		.notNull(),
 	userId: uuid("user_id")
-		.references(() => userTable.id)
+		.references(() => userTable.id, { onDelete: "cascade" })
 		.notNull(),
 
-	subscriptionId: uuid("subscription_id").references(() => subscriptionTable.id),
+	subscriptionId: uuid("subscription_id").references(() => subscriptionTable.id, {
+		onDelete: "cascade",
+	}),
 	status: promoCodeRedemptionEnum().default("PENDING"),
 	discountType: discountTypeEnum("discount_type"),
 	durationInCicle: integer("duration_in_cicles").notNull(),

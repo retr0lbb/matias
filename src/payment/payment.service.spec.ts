@@ -17,6 +17,7 @@ import { PaymentService } from "./payment.service.js";
 
 // Tests marked with "GAP:" describe behavior the service should have but does
 // not have yet. They are expected to fail until the source is fixed.
+// (None are open right now.)
 
 const API_KEY = "$aact_hmlg_fake-key-used-only-in-tests";
 const WEBHOOK_TOKEN = "fake-webhook-token-0123456789abcdef";
@@ -438,8 +439,7 @@ describe("PaymentService", () => {
 			expect(second).toEqual({ status: "fulfilled", value: buildCustomer({ id: "cus_b" }) });
 		});
 
-		// GAP: a 2xx answer that is not JSON (proxy page, truncated body) escapes
-		// as a raw SyntaxError instead of a payment provider error.
+		// A 2xx answer that is not JSON (proxy page, truncated body) is a provider error.
 		it.each([
 			["is not JSON", textResponse("<html>OK</html>", 200)],
 			["is empty", textResponse("", 200)],
@@ -452,8 +452,7 @@ describe("PaymentService", () => {
 			);
 		});
 
-		// GAP: the response is trusted blindly, so a customer without an id is
-		// returned and the caller goes on to store `undefined` as the customer id.
+		// A 2xx without a customer id is a provider error, never returned to the caller.
 		it.each([
 			["null", null],
 			["an empty object", {}],
@@ -553,9 +552,9 @@ describe("PaymentService", () => {
 			);
 		});
 
-		// GAP: a timeout does not mean Asaas did not create the subscription. The
-		// service gives the caller no way to tell, so a subscription can be left
-		// on Asaas with no local record. This documents the single attempt only.
+		// A timeout does not mean Asaas did not create the subscription, so it is
+		// never retried here: the caller gets ServiceUnavailableException and
+		// SubscriptionService leaves the intent PENDING for the crons.
 		it("should not retry a subscription that timed out", async () => {
 			const { service } = await buildService();
 			fetchMock.mockRejectedValue(new DOMException("The operation timed out", "TimeoutError"));
@@ -565,7 +564,7 @@ describe("PaymentService", () => {
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 		});
 
-		// GAP: same blind trust as createCustomer.
+		// Same check as createCustomer: no id means a provider error.
 		it.each([
 			["null", null],
 			["an empty object", {}],
@@ -641,7 +640,7 @@ describe("PaymentService", () => {
 			);
 		});
 
-		// GAP: a null body makes the service read `.data` of null.
+		// A null body is an empty list, not a crash.
 		it("should return an empty array when Asaas answers 200 with null", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse(null));
@@ -698,6 +697,75 @@ describe("PaymentService", () => {
 			fetchMock.mockRejectedValue(new TypeError("fetch failed"));
 
 			await expect(service.findSubscription("sub_fake_1")).rejects.toThrow(
+				ServiceUnavailableException,
+			);
+		});
+	});
+
+	describe("findSubscriptionByExternalReference", () => {
+		const REFERENCE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+		it("should GET the subscriptions filtered by the external reference", async () => {
+			const { service } = await buildService();
+			fetchMock.mockResolvedValue(jsonResponse({ data: [buildSubscription()] }));
+
+			await service.findSubscriptionByExternalReference(REFERENCE);
+
+			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions?externalReference=${REFERENCE}`);
+			expect(requestOf().init.method).toBe("GET");
+			expect(requestOf().init).not.toHaveProperty("body");
+		});
+
+		it("should url-encode the external reference", async () => {
+			const { service } = await buildService();
+			fetchMock.mockResolvedValue(jsonResponse({ data: [] }));
+
+			await service.findSubscriptionByExternalReference("x&status=ACTIVE");
+
+			expect(requestOf().url).toBe(
+				`${SANDBOX_URL}/subscriptions?externalReference=x%26status%3DACTIVE`,
+			);
+		});
+
+		it("should return the first subscription that is not deleted", async () => {
+			const { service } = await buildService();
+			const live = buildSubscription({ id: "sub_fake_2" });
+			fetchMock.mockResolvedValue(
+				jsonResponse({ data: [buildSubscription({ deleted: true }), live] }),
+			);
+
+			await expect(service.findSubscriptionByExternalReference(REFERENCE)).resolves.toEqual(live);
+		});
+
+		it.each([
+			["the list is empty", { data: [] }],
+			["every match is deleted", { data: [buildSubscription({ deleted: true })] }],
+			["the body has no data", {}],
+			["the body is null", null],
+		])("should return null when %s", async (_l, body) => {
+			const { service } = await buildService();
+			fetchMock.mockResolvedValue(jsonResponse(body));
+
+			await expect(service.findSubscriptionByExternalReference(REFERENCE)).resolves.toBeNull();
+		});
+
+		it.each([401, 403, 404, 500, 502])(
+			"should throw BadGatewayException when Asaas answers %i",
+			async (status) => {
+				const { service } = await buildService();
+				fetchMock.mockResolvedValue(jsonResponse(asaasError(), status));
+
+				await expect(service.findSubscriptionByExternalReference(REFERENCE)).rejects.toThrow(
+					BadGatewayException,
+				);
+			},
+		);
+
+		it("should throw ServiceUnavailableException when Asaas does not respond", async () => {
+			const { service } = await buildService();
+			fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+
+			await expect(service.findSubscriptionByExternalReference(REFERENCE)).rejects.toThrow(
 				ServiceUnavailableException,
 			);
 		});
