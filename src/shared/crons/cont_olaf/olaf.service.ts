@@ -6,7 +6,7 @@ import { subscriptionTable } from "../../../db/schemas/subscriptions.js";
 import type { AsaasSubscription } from "../../../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../../../payment/payment.service.js";
 import { PaymentRecordService } from "../../../subscription/payment-record.service.js";
-import { SubscriptionService } from "../../../subscription/subscription.service.js";
+import { SubscriptionLifecycleService } from "../../services/subscription-lifetime.js";
 import { eventForChargeStatus, PAID_CHARGE_STATUSES } from "./olaf.mapping.js";
 
 /** A PENDING row without an Asaas id younger than this may still be in creation. */
@@ -40,7 +40,7 @@ export class CountOlafService {
 	constructor(
 		@InjectDrizzle() private readonly db: NodePgDatabase,
 		private readonly paymentService: PaymentService,
-		private readonly subscriptionService: SubscriptionService,
+		private readonly subCycle: SubscriptionLifecycleService,
 		private readonly paymentRecords: PaymentRecordService,
 	) {}
 
@@ -110,7 +110,7 @@ export class CountOlafService {
 			}
 
 			asaasSubscriptionId = remote.id;
-			if (await this.subscriptionService.linkAsaasSubscription(id, asaasSubscriptionId)) {
+			if (await this.subCycle.linkAsaasSubscription(id, asaasSubscriptionId)) {
 				this.logger.warn(`Subscription ${id} linked to Asaas ${asaasSubscriptionId}: orphan`);
 			}
 		} else {
@@ -147,7 +147,7 @@ export class CountOlafService {
 		if (!hasPaidCharge) return;
 
 		if (subscription.status === "PENDING") {
-			const activated = await this.subscriptionService.activateFromPayment(id, asaasSubscriptionId);
+			const activated = await this.subCycle.activateFromPayment(id, asaasSubscriptionId);
 			if (activated) {
 				summary.activated++;
 				this.logger.warn(`Subscription ${id} activated: paid on Asaas but still PENDING`);
@@ -155,7 +155,7 @@ export class CountOlafService {
 		}
 
 		// Also catches a missed renewal webhook that should have ended the promo.
-		await this.subscriptionService.endDiscountIfExhausted(id, asaasSubscriptionId);
+		await this.subCycle.endDiscountIfExhausted(id, asaasSubscriptionId);
 	}
 
 	private async end(
@@ -164,7 +164,7 @@ export class CountOlafService {
 		reason: string,
 		summary: OlafSummary,
 	): Promise<void> {
-		const ended = await this.subscriptionService.deactivate(id, asaasSubscriptionId, reason);
+		const ended = await this.subCycle.deactivate(id, asaasSubscriptionId, reason);
 		if (ended) {
 			summary.deactivated++;
 			this.logger.warn(`Subscription ${id} deactivated: ${reason}`);

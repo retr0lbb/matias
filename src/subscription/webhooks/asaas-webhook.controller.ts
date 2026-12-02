@@ -9,6 +9,7 @@ import {
 	UnauthorizedException,
 } from "@nestjs/common";
 import { PaymentService } from "../../payment/payment.service.js";
+import { SubscriptionLifecycleService } from "../../shared/services/subscription-lifetime.js";
 import { asaasWebhookSchema } from "../dto/asaas-webhook.dto.js";
 import { PaymentRecordService } from "../payment-record.service.js";
 import { SubscriptionService } from "../subscription.service.js";
@@ -40,6 +41,7 @@ export class AsaasWebhookController {
 		private readonly paymentService: PaymentService,
 		private readonly subService: SubscriptionService,
 		private readonly paymentRecords: PaymentRecordService,
+		private readonly lifecycle: SubscriptionLifecycleService,
 	) {}
 
 	/**
@@ -68,7 +70,7 @@ export class AsaasWebhookController {
 		const subject = payment?.id ?? subscription?.id ?? "an unidentified object";
 
 		if (PAID_EVENTS.has(event) && payment) {
-			const activated = await this.subService.activateFromPayment(reference, asaasSubscriptionId);
+			const activated = await this.lifecycle.activateFromPayment(reference, asaasSubscriptionId);
 			// Not a first payment: it may be the late payment of an overdue charge.
 			const reactivated =
 				!activated && (await this.subService.reactivatePastDue(reference, asaasSubscriptionId));
@@ -83,7 +85,7 @@ export class AsaasWebhookController {
 				`${event} for ${subject}: ${marked ? "subscription marked as past due" : "no active subscription to mark"}`,
 			);
 		} else if (ENDED_EVENTS.has(event)) {
-			const ended = await this.subService.deactivate(reference, asaasSubscriptionId, event);
+			const ended = await this.lifecycle.deactivate(reference, asaasSubscriptionId, event);
 			this.logger.warn(
 				`${event} for ${subject}: ${ended ? "subscription deactivated" : "no live subscription to deactivate"}`,
 			);
@@ -97,7 +99,7 @@ export class AsaasWebhookController {
 
 		// Counts the paid charges stored above, so it has to run after them.
 		if (PAID_EVENTS.has(event) && payment) {
-			const ended = await this.subService.endDiscountIfExhausted(reference, asaasSubscriptionId);
+			const ended = await this.lifecycle.endDiscountIfExhausted(reference, asaasSubscriptionId);
 			if (ended) this.logger.log(`${event} for ${subject}: promo discount removed from Asaas`);
 		}
 

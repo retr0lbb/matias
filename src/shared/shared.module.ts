@@ -1,10 +1,12 @@
-import { Module } from '@nestjs/common';
-import { CredentialService } from './services/credentials.js';
-import { PasswordHasher } from '@nestjs/authentication';
+import { PasswordHasher } from "@nestjs/authentication";
+import { Module } from "@nestjs/common";
+import { PaymentModule } from "../payment/payment.module.js";
+import { CredentialService } from "./services/credentials.js";
+import { SubscriptionLifecycleService } from "./services/subscription-lifetime.js";
 
 @Module({
-    imports: [],
-    providers: [CredentialService, PasswordHasher],
-    exports: [CredentialService]
+	imports: [PaymentModule],
+	providers: [CredentialService, PasswordHasher, SubscriptionLifecycleService],
+	exports: [CredentialService, SubscriptionLifecycleService],
 })
 export class SharedModule {}

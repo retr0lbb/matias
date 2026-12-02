@@ -2,6 +2,7 @@ import { Logger, UnauthorizedException } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import type { MockedFunction, MockInstance } from "vitest";
 import { PaymentService } from "../../payment/payment.service.js";
+import { SubscriptionLifecycleService } from "../../shared/services/subscription-lifetime.js";
 import { PaymentRecordService } from "../payment-record.service.js";
 import { SubscriptionService } from "../subscription.service.js";
 import { AsaasWebhookController } from "./asaas-webhook.controller.js";
@@ -15,14 +16,17 @@ const createPaymentServiceMock = () => ({
 });
 
 const createSubscriptionServiceMock = () => ({
-	activateFromPayment: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["activateFromPayment"]
-	>,
 	reactivatePastDue: vi.fn() as unknown as MockedFunction<SubscriptionService["reactivatePastDue"]>,
 	markPastDue: vi.fn() as unknown as MockedFunction<SubscriptionService["markPastDue"]>,
-	deactivate: vi.fn() as unknown as MockedFunction<SubscriptionService["deactivate"]>,
+});
+
+const createLifecycleMock = () => ({
+	activateFromPayment: vi.fn() as unknown as MockedFunction<
+		SubscriptionLifecycleService["activateFromPayment"]
+	>,
+	deactivate: vi.fn() as unknown as MockedFunction<SubscriptionLifecycleService["deactivate"]>,
 	endDiscountIfExhausted: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["endDiscountIfExhausted"]
+		SubscriptionLifecycleService["endDiscountIfExhausted"]
 	>,
 });
 
@@ -71,6 +75,7 @@ describe("AsaasWebhookController", () => {
 	let controller: AsaasWebhookController;
 	let paymentService: ReturnType<typeof createPaymentServiceMock>;
 	let subscriptionService: ReturnType<typeof createSubscriptionServiceMock>;
+	let lifecycle: ReturnType<typeof createLifecycleMock>;
 	let paymentRecords: ReturnType<typeof createPaymentRecordServiceMock>;
 	let infoLog: MockInstance<Logger["log"]>;
 	let warnLog: MockInstance<Logger["warn"]>;
@@ -78,12 +83,13 @@ describe("AsaasWebhookController", () => {
 	beforeEach(async () => {
 		paymentService = createPaymentServiceMock();
 		subscriptionService = createSubscriptionServiceMock();
+		lifecycle = createLifecycleMock();
 		paymentService.isValidWebhookToken.mockReturnValue(true);
-		subscriptionService.activateFromPayment.mockResolvedValue(true);
+		lifecycle.activateFromPayment.mockResolvedValue(true);
 		subscriptionService.reactivatePastDue.mockResolvedValue(false);
 		subscriptionService.markPastDue.mockResolvedValue(true);
-		subscriptionService.deactivate.mockResolvedValue(true);
-		subscriptionService.endDiscountIfExhausted.mockResolvedValue(false);
+		lifecycle.deactivate.mockResolvedValue(true);
+		lifecycle.endDiscountIfExhausted.mockResolvedValue(false);
 		paymentRecords = createPaymentRecordServiceMock();
 		paymentRecords.recordFromWebhook.mockResolvedValue(true);
 
@@ -93,6 +99,7 @@ describe("AsaasWebhookController", () => {
 				{ provide: PaymentService, useValue: paymentService },
 				{ provide: SubscriptionService, useValue: subscriptionService },
 				{ provide: PaymentRecordService, useValue: paymentRecords },
+				{ provide: SubscriptionLifecycleService, useValue: lifecycle },
 			],
 		}).compile();
 
@@ -144,7 +151,7 @@ describe("AsaasWebhookController", () => {
 					controller.handle(headersWith("wrong-token"), buildEvent("PAYMENT_RECEIVED")),
 				).rejects.toThrow();
 
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 			});
 
 			it("should reject an invalid token even when the body is malformed", async () => {
@@ -178,8 +185,8 @@ describe("AsaasWebhookController", () => {
 				async (event) => {
 					const result = await controller.handle(headersWith(TOKEN), buildEvent(event));
 
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledTimes(1);
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledTimes(1);
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_SUBSCRIPTION_ID,
 					);
@@ -195,7 +202,7 @@ describe("AsaasWebhookController", () => {
 						buildEvent("PAYMENT_CONFIRMED", { billingType }),
 					);
 
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_SUBSCRIPTION_ID,
 					);
@@ -203,7 +210,7 @@ describe("AsaasWebhookController", () => {
 			);
 
 			it("should acknowledge the event when there was nothing to activate", async () => {
-				subscriptionService.activateFromPayment.mockResolvedValue(false);
+				lifecycle.activateFromPayment.mockResolvedValue(false);
 
 				await expect(
 					controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED")),
@@ -223,7 +230,7 @@ describe("AsaasWebhookController", () => {
 						buildEvent("PAYMENT_RECEIVED", { externalReference: reference }),
 					);
 
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 						undefined,
 						ASAAS_SUBSCRIPTION_ID,
 					);
@@ -241,7 +248,7 @@ describe("AsaasWebhookController", () => {
 						buildEvent("PAYMENT_RECEIVED", { subscription }),
 					);
 
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						undefined,
 					);
@@ -249,7 +256,7 @@ describe("AsaasWebhookController", () => {
 			);
 
 			it("should reactivate a past due subscription when there was nothing to activate", async () => {
-				subscriptionService.activateFromPayment.mockResolvedValue(false);
+				lifecycle.activateFromPayment.mockResolvedValue(false);
 				subscriptionService.reactivatePastDue.mockResolvedValue(true);
 
 				const result = await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED"));
@@ -273,7 +280,7 @@ describe("AsaasWebhookController", () => {
 				["reactivated a past due subscription", false, true, "past due subscription reactivated"],
 				["changed nothing", false, false, "nothing to activate"],
 			])("should log that the payment %s", async (_label, activated, reactivated, outcome) => {
-				subscriptionService.activateFromPayment.mockResolvedValue(activated);
+				lifecycle.activateFromPayment.mockResolvedValue(activated);
 				subscriptionService.reactivatePastDue.mockResolvedValue(reactivated);
 
 				await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED"));
@@ -284,7 +291,7 @@ describe("AsaasWebhookController", () => {
 
 			it("should fail the delivery when the reactivation fails, so Asaas retries it", async () => {
 				const failure = new Error("connection terminated");
-				subscriptionService.activateFromPayment.mockResolvedValue(false);
+				lifecycle.activateFromPayment.mockResolvedValue(false);
 				subscriptionService.reactivatePastDue.mockRejectedValue(failure);
 
 				await expect(
@@ -298,7 +305,7 @@ describe("AsaasWebhookController", () => {
 					buildEvent("PAYMENT_RECEIVED", { externalReference: "056984" }),
 				);
 
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 					"056984",
 					ASAAS_SUBSCRIPTION_ID,
 				);
@@ -313,7 +320,7 @@ describe("AsaasWebhookController", () => {
 				await expect(controller.handle(headersWith(TOKEN), event)).resolves.toEqual({
 					received: true,
 				});
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_SUBSCRIPTION_ID,
 				);
@@ -321,7 +328,7 @@ describe("AsaasWebhookController", () => {
 
 			it("should fail the delivery when the activation fails, so Asaas retries it", async () => {
 				const failure = new Error("connection terminated");
-				subscriptionService.activateFromPayment.mockRejectedValue(failure);
+				lifecycle.activateFromPayment.mockRejectedValue(failure);
 
 				await expect(
 					controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED")),
@@ -329,7 +336,7 @@ describe("AsaasWebhookController", () => {
 			});
 
 			it("should acknowledge both deliveries when the same event arrives twice", async () => {
-				subscriptionService.activateFromPayment
+				lifecycle.activateFromPayment
 					.mockResolvedValueOnce(true)
 					.mockResolvedValueOnce(false);
 				const event = buildEvent("PAYMENT_RECEIVED");
@@ -340,11 +347,11 @@ describe("AsaasWebhookController", () => {
 				]);
 
 				expect(results).toEqual([{ received: true }, { received: true }]);
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledTimes(2);
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledTimes(2);
 			});
 
 			it("should acknowledge CONFIRMED and RECEIVED of the same payment arriving together", async () => {
-				subscriptionService.activateFromPayment
+				lifecycle.activateFromPayment
 					.mockResolvedValueOnce(true)
 					.mockResolvedValueOnce(false);
 
@@ -370,7 +377,7 @@ describe("AsaasWebhookController", () => {
 					buildEvent("PAYMENT_RECEIVED", { id: undefined }),
 				);
 
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_SUBSCRIPTION_ID,
 				);
@@ -389,7 +396,7 @@ describe("AsaasWebhookController", () => {
 				await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED"));
 
 				expect(subscriptionService.markPastDue).not.toHaveBeenCalled();
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 			});
 		});
 
@@ -408,8 +415,8 @@ describe("AsaasWebhookController", () => {
 			it("should not activate or deactivate anything on PAYMENT_OVERDUE", async () => {
 				await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_OVERDUE"));
 
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 			});
 
 			it.each([
@@ -440,8 +447,8 @@ describe("AsaasWebhookController", () => {
 				async (event) => {
 					const result = await controller.handle(headersWith(TOKEN), buildEvent(event));
 
-					expect(subscriptionService.deactivate).toHaveBeenCalledTimes(1);
-					expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+					expect(lifecycle.deactivate).toHaveBeenCalledTimes(1);
+					expect(lifecycle.deactivate).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_SUBSCRIPTION_ID,
 						event,
@@ -465,7 +472,7 @@ describe("AsaasWebhookController", () => {
 
 					await controller.handle(headersWith(TOKEN), body);
 
-					expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+					expect(lifecycle.deactivate).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_SUBSCRIPTION_ID,
 						event,
@@ -481,7 +488,7 @@ describe("AsaasWebhookController", () => {
 
 				await controller.handle(headersWith(TOKEN), body);
 
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					null,
 					ASAAS_SUBSCRIPTION_ID,
 					"SUBSCRIPTION_DELETED",
@@ -493,7 +500,7 @@ describe("AsaasWebhookController", () => {
 					controller.handle(headersWith(TOKEN), buildEvent("SUBSCRIPTION_DELETED", null)),
 				).resolves.toEqual({ received: true });
 
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					undefined,
 					undefined,
 					"SUBSCRIPTION_DELETED",
@@ -503,7 +510,7 @@ describe("AsaasWebhookController", () => {
 			it("should not activate or mark past due anything on an ended event", async () => {
 				await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_REFUNDED"));
 
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 				expect(subscriptionService.markPastDue).not.toHaveBeenCalled();
 			});
 
@@ -511,7 +518,7 @@ describe("AsaasWebhookController", () => {
 				["there was a live subscription", true],
 				["there was no live subscription", false],
 			])("should warn and acknowledge when %s", async (_label, ended) => {
-				subscriptionService.deactivate.mockResolvedValue(ended);
+				lifecycle.deactivate.mockResolvedValue(ended);
 
 				await expect(
 					controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_REFUNDED")),
@@ -521,7 +528,7 @@ describe("AsaasWebhookController", () => {
 
 			it("should fail the delivery when the deactivation fails, so Asaas retries it", async () => {
 				const failure = new Error("connection terminated");
-				subscriptionService.deactivate.mockRejectedValue(failure);
+				lifecycle.deactivate.mockRejectedValue(failure);
 
 				await expect(
 					controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_REFUNDED")),
@@ -538,9 +545,9 @@ describe("AsaasWebhookController", () => {
 					});
 
 					expect(warnLog).toHaveBeenCalledTimes(1);
-					expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+					expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 					expect(subscriptionService.markPastDue).not.toHaveBeenCalled();
-					expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+					expect(lifecycle.deactivate).not.toHaveBeenCalled();
 				},
 			);
 		});
@@ -562,16 +569,16 @@ describe("AsaasWebhookController", () => {
 				await expect(controller.handle(headersWith(TOKEN), buildEvent(event))).resolves.toEqual({
 					received: true,
 				});
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 				expect(subscriptionService.markPastDue).not.toHaveBeenCalled();
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 			});
 
 			it("should acknowledge a paid event that carries no payment", async () => {
 				await expect(
 					controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED", null)),
 				).resolves.toEqual({ received: true });
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 			});
 		});
 
@@ -606,7 +613,7 @@ describe("AsaasWebhookController", () => {
 				await expect(controller.handle(headersWith(TOKEN), body)).resolves.toEqual({
 					received: true,
 				});
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 			});
 
 			it("should warn when the body is malformed", async () => {
@@ -651,7 +658,7 @@ describe("AsaasWebhookController", () => {
 			it("should record the charge after the subscription was activated", async () => {
 				await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED"));
 
-				const activatedAt = subscriptionService.activateFromPayment.mock.invocationCallOrder[0];
+				const activatedAt = lifecycle.activateFromPayment.mock.invocationCallOrder[0];
 				const recordedAt = paymentRecords.recordFromWebhook.mock.invocationCallOrder[0];
 				expect(activatedAt).toBeLessThan(recordedAt ?? 0);
 			});
@@ -664,7 +671,7 @@ describe("AsaasWebhookController", () => {
 			])("should still activate the subscription when the charge has %s", async (_label, field) => {
 				await controller.handle(headersWith(TOKEN), buildEvent("PAYMENT_RECEIVED", field));
 
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_SUBSCRIPTION_ID,
 				);

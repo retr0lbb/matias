@@ -10,7 +10,7 @@ import type {
 	AsaasSubscription,
 } from "../../../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../../../payment/payment.service.js";
-import { SubscriptionService } from "../../../subscription/subscription.service.js";
+import { SubscriptionLifecycleService } from "../../services/subscription-lifetime.js";
 import {
 	BELIARGE_REASON,
 	CLEANUP_STATUS_ENUM,
@@ -90,13 +90,13 @@ const createPaymentServiceMock = () => ({
 	>,
 });
 
-const createSubscriptionServiceMock = () => ({
-	deactivate: vi.fn() as unknown as MockedFunction<SubscriptionService["deactivate"]>,
+const createLifecycleMock = () => ({
+	deactivate: vi.fn() as unknown as MockedFunction<SubscriptionLifecycleService["deactivate"]>,
 	activateFromPayment: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["activateFromPayment"]
+		SubscriptionLifecycleService["activateFromPayment"]
 	>,
 	linkAsaasSubscription: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["linkAsaasSubscription"]
+		SubscriptionLifecycleService["linkAsaasSubscription"]
 	>,
 });
 
@@ -171,14 +171,14 @@ describe("MrBeliargeService", () => {
 	let service: MrBeliargeService;
 	let db: ReturnType<typeof createDbMock>;
 	let paymentService: ReturnType<typeof createPaymentServiceMock>;
-	let subscriptionService: ReturnType<typeof createSubscriptionServiceMock>;
+	let lifecycle: ReturnType<typeof createLifecycleMock>;
 	let warnLog: MockInstance<Logger["warn"]>;
 	let errorLog: MockInstance<Logger["error"]>;
 
 	beforeEach(async () => {
 		db = createDbMock();
 		paymentService = createPaymentServiceMock();
-		subscriptionService = createSubscriptionServiceMock();
+		lifecycle = createLifecycleMock();
 		warnLog = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
 		errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 
@@ -187,7 +187,7 @@ describe("MrBeliargeService", () => {
 				MrBeliargeService,
 				{ provide: getDrizzleToken(), useValue: db },
 				{ provide: PaymentService, useValue: paymentService },
-				{ provide: SubscriptionService, useValue: subscriptionService },
+				{ provide: SubscriptionLifecycleService, useValue: lifecycle },
 			],
 		}).compile();
 
@@ -248,37 +248,37 @@ describe("MrBeliargeService", () => {
 
 			expect(summary).toEqual({ checked: 0, deactivated: 0, failed: 0 });
 			expect(paymentService.deactivateSubscription).not.toHaveBeenCalled();
-			expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+			expect(lifecycle.deactivate).not.toHaveBeenCalled();
 		});
 
 		it("should deactivate on Asaas and then locally when the subscription is delinquent", async () => {
 			db.chain.having.mockResolvedValue([buildDelinquent()]);
-			subscriptionService.deactivate.mockResolvedValue(true);
+			lifecycle.deactivate.mockResolvedValue(true);
 
 			const summary = await service.run(NOW);
 
 			expect(summary).toEqual({ checked: 1, deactivated: 1, failed: 0 });
 			expect(paymentService.deactivateSubscription).toHaveBeenCalledWith("sub_fake_1");
-			expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+			expect(lifecycle.deactivate).toHaveBeenCalledWith(
 				SUBSCRIPTION_ID,
 				"sub_fake_1",
 				BELIARGE_REASON,
 			);
 			expect(
 				paymentService.deactivateSubscription.mock.invocationCallOrder[0],
-			).toBeLessThan(subscriptionService.deactivate.mock.invocationCallOrder[0] ?? 0);
+			).toBeLessThan(lifecycle.deactivate.mock.invocationCallOrder[0] ?? 0);
 			expect(warnLog.mock.calls[0]?.join(" ")).toContain("2026-11-10");
 		});
 
 		it("should only deactivate locally when the subscription has no Asaas id", async () => {
 			db.chain.having.mockResolvedValue([buildDelinquent({ asaasSubscriptionId: null })]);
-			subscriptionService.deactivate.mockResolvedValue(true);
+			lifecycle.deactivate.mockResolvedValue(true);
 
 			const summary = await service.run(NOW);
 
 			expect(summary).toEqual({ checked: 1, deactivated: 1, failed: 0 });
 			expect(paymentService.deactivateSubscription).not.toHaveBeenCalled();
-			expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+			expect(lifecycle.deactivate).toHaveBeenCalledWith(
 				SUBSCRIPTION_ID,
 				null,
 				BELIARGE_REASON,
@@ -287,7 +287,7 @@ describe("MrBeliargeService", () => {
 
 		it("should not count the subscription when it was already ended locally", async () => {
 			db.chain.having.mockResolvedValue([buildDelinquent()]);
-			subscriptionService.deactivate.mockResolvedValue(false);
+			lifecycle.deactivate.mockResolvedValue(false);
 
 			const summary = await service.run(NOW);
 
@@ -304,14 +304,14 @@ describe("MrBeliargeService", () => {
 			const summary = await service.run(NOW);
 
 			expect(summary).toEqual({ checked: 1, deactivated: 0, failed: 1 });
-			expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+			expect(lifecycle.deactivate).not.toHaveBeenCalled();
 			expect(errorLog.mock.calls[0]?.join(" ")).toContain(SUBSCRIPTION_ID);
 			expect(errorLog.mock.calls[0]?.join(" ")).toContain("Payment provider error");
 		});
 
 		it("should count a failure when the local deactivation throws", async () => {
 			db.chain.having.mockResolvedValue([buildDelinquent()]);
-			subscriptionService.deactivate.mockRejectedValue("db down");
+			lifecycle.deactivate.mockRejectedValue("db down");
 
 			const summary = await service.run(NOW);
 
@@ -327,13 +327,13 @@ describe("MrBeliargeService", () => {
 			paymentService.deactivateSubscription
 				.mockRejectedValueOnce(new Error("timeout"))
 				.mockResolvedValueOnce({} as Awaited<ReturnType<PaymentService["deactivateSubscription"]>>);
-			subscriptionService.deactivate.mockResolvedValue(true);
+			lifecycle.deactivate.mockResolvedValue(true);
 
 			const summary = await service.run(NOW);
 
 			expect(summary).toEqual({ checked: 2, deactivated: 1, failed: 1 });
-			expect(subscriptionService.deactivate).toHaveBeenCalledTimes(1);
-			expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+			expect(lifecycle.deactivate).toHaveBeenCalledTimes(1);
+			expect(lifecycle.deactivate).toHaveBeenCalledWith(
 				OTHER_SUBSCRIPTION_ID,
 				"sub_fake_2",
 				BELIARGE_REASON,
@@ -378,8 +378,8 @@ describe("MrBeliargeService", () => {
 			paymentService.findSubscriptionByExternalReference.mockResolvedValue(null);
 			paymentService.listSubscriptionPayments.mockResolvedValue([buildCharge()]);
 			paymentService.deactivateSubscription.mockResolvedValue(buildRemote({ status: "INACTIVE" }));
-			subscriptionService.activateFromPayment.mockResolvedValue(true);
-			subscriptionService.linkAsaasSubscription.mockResolvedValue(true);
+			lifecycle.activateFromPayment.mockResolvedValue(true);
+			lifecycle.linkAsaasSubscription.mockResolvedValue(true);
 		});
 
 		afterEach(() => {
@@ -416,7 +416,7 @@ describe("MrBeliargeService", () => {
 				expect(db.delete).toHaveBeenCalledOnce();
 				expect(db.transaction).not.toHaveBeenCalled();
 				expect(deleteConditions()[0]?.params).toEqual([SUBSCRIPTION_ID, "PENDING"]);
-				expect(subscriptionService.linkAsaasSubscription).not.toHaveBeenCalled();
+				expect(lifecycle.linkAsaasSubscription).not.toHaveBeenCalled();
 				expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
 			});
 
@@ -439,7 +439,7 @@ describe("MrBeliargeService", () => {
 
 				await service.cleanPreviousSub(orphan());
 
-				expect(subscriptionService.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
+				expect(lifecycle.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 				);
@@ -454,7 +454,7 @@ describe("MrBeliargeService", () => {
 
 				await expect(service.cleanPreviousSub(orphan())).resolves.toBe(CLEANUP_STATUS_ENUM.PAID);
 
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 				);
@@ -483,7 +483,7 @@ describe("MrBeliargeService", () => {
 
 			it("should propagate the error without going on when linking the Asaas id fails", async () => {
 				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
-				subscriptionService.linkAsaasSubscription.mockRejectedValue(
+				lifecycle.linkAsaasSubscription.mockRejectedValue(
 					new Error("connection terminated"),
 				);
 
@@ -500,7 +500,7 @@ describe("MrBeliargeService", () => {
 
 				expect(paymentService.findSubscription).toHaveBeenCalledExactlyOnceWith(ASAAS_ID);
 				expect(paymentService.findSubscriptionByExternalReference).not.toHaveBeenCalled();
-				expect(subscriptionService.linkAsaasSubscription).not.toHaveBeenCalled();
+				expect(lifecycle.linkAsaasSubscription).not.toHaveBeenCalled();
 			});
 
 			it("should not wait for the 5 minutes when the intent already has an Asaas id", async () => {
@@ -543,7 +543,7 @@ describe("MrBeliargeService", () => {
 						CLEANUP_STATUS_ENUM.PAID,
 					);
 
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledExactlyOnceWith(
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledExactlyOnceWith(
 						SUBSCRIPTION_ID,
 						ASAAS_ID,
 					);
@@ -560,7 +560,7 @@ describe("MrBeliargeService", () => {
 
 				await service.cleanPreviousSub(buildSubscription());
 
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(null, ASAAS_ID);
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(null, ASAAS_ID);
 			});
 
 			it.each([
@@ -573,7 +573,7 @@ describe("MrBeliargeService", () => {
 					paymentService.listSubscriptionPayments.mockResolvedValue([
 						buildCharge({ status: "RECEIVED" }),
 					]);
-					subscriptionService.activateFromPayment.mockResolvedValue(false);
+					lifecycle.activateFromPayment.mockResolvedValue(false);
 					givenCurrentStatus(status);
 
 					await expect(service.cleanPreviousSub(buildSubscription())).resolves.toBe(expected);
@@ -596,7 +596,7 @@ describe("MrBeliargeService", () => {
 				expect(db.delete).not.toHaveBeenCalled();
 				expect(deleteConditions()[0]?.params).toEqual([SUBSCRIPTION_ID, "PENDING"]);
 				expect(paymentService.deactivateSubscription).toHaveBeenCalledExactlyOnceWith(ASAAS_ID);
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 			});
 
 			it("should delete the row locally before cancelling it on Asaas", async () => {
@@ -652,7 +652,7 @@ describe("MrBeliargeService", () => {
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
 				]);
-				subscriptionService.activateFromPayment.mockRejectedValue(new Error("db down"));
+				lifecycle.activateFromPayment.mockRejectedValue(new Error("db down"));
 
 				await expect(service.cleanPreviousSub(buildSubscription())).rejects.toThrow("db down");
 			});

@@ -10,7 +10,7 @@ import type {
 } from "../../../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../../../payment/payment.service.js";
 import { PaymentRecordService } from "../../../subscription/payment-record.service.js";
-import { SubscriptionService } from "../../../subscription/subscription.service.js";
+import { SubscriptionLifecycleService } from "../../services/subscription-lifetime.js";
 import {
 	CountOlafService,
 	type LiveSubscription,
@@ -52,16 +52,16 @@ const createPaymentServiceMock = () => ({
 	>,
 });
 
-const createSubscriptionServiceMock = () => ({
-	deactivate: vi.fn() as unknown as MockedFunction<SubscriptionService["deactivate"]>,
+const createLifecycleMock = () => ({
+	deactivate: vi.fn() as unknown as MockedFunction<SubscriptionLifecycleService["deactivate"]>,
 	activateFromPayment: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["activateFromPayment"]
+		SubscriptionLifecycleService["activateFromPayment"]
 	>,
 	endDiscountIfExhausted: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["endDiscountIfExhausted"]
+		SubscriptionLifecycleService["endDiscountIfExhausted"]
 	>,
 	linkAsaasSubscription: vi.fn() as unknown as MockedFunction<
-		SubscriptionService["linkAsaasSubscription"]
+		SubscriptionLifecycleService["linkAsaasSubscription"]
 	>,
 });
 
@@ -122,7 +122,7 @@ describe("CountOlafService", () => {
 	let service: CountOlafService;
 	let db: ReturnType<typeof createDbMock>;
 	let paymentService: ReturnType<typeof createPaymentServiceMock>;
-	let subscriptionService: ReturnType<typeof createSubscriptionServiceMock>;
+	let lifecycle: ReturnType<typeof createLifecycleMock>;
 	let paymentRecords: ReturnType<typeof createPaymentRecordsMock>;
 	let warnLog: MockInstance<Logger["warn"]>;
 	let errorLog: MockInstance<Logger["error"]>;
@@ -133,18 +133,18 @@ describe("CountOlafService", () => {
 	beforeEach(async () => {
 		db = createDbMock();
 		paymentService = createPaymentServiceMock();
-		subscriptionService = createSubscriptionServiceMock();
+		lifecycle = createLifecycleMock();
 		paymentRecords = createPaymentRecordsMock();
 		warnLog = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
 		errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 
 		paymentService.findSubscription.mockResolvedValue(buildRemote());
 		paymentService.findSubscriptionByExternalReference.mockResolvedValue(null);
-		subscriptionService.linkAsaasSubscription.mockResolvedValue(true);
+		lifecycle.linkAsaasSubscription.mockResolvedValue(true);
 		paymentService.listSubscriptionPayments.mockResolvedValue([]);
-		subscriptionService.deactivate.mockResolvedValue(true);
-		subscriptionService.activateFromPayment.mockResolvedValue(true);
-		subscriptionService.endDiscountIfExhausted.mockResolvedValue(false);
+		lifecycle.deactivate.mockResolvedValue(true);
+		lifecycle.activateFromPayment.mockResolvedValue(true);
+		lifecycle.endDiscountIfExhausted.mockResolvedValue(false);
 		paymentRecords.recordFromWebhook.mockResolvedValue(true);
 
 		const module = await Test.createTestingModule({
@@ -152,7 +152,7 @@ describe("CountOlafService", () => {
 				CountOlafService,
 				{ provide: getDrizzleToken(), useValue: db },
 				{ provide: PaymentService, useValue: paymentService },
-				{ provide: SubscriptionService, useValue: subscriptionService },
+				{ provide: SubscriptionLifecycleService, useValue: lifecycle },
 				{ provide: PaymentRecordService, useValue: paymentRecords },
 			],
 		}).compile();
@@ -226,13 +226,13 @@ describe("CountOlafService", () => {
 
 				const summary = await service.run(NOW);
 
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					null,
 					NOT_ON_ASAAS_REASON,
 				);
 				expect(summary.deactivated).toBe(1);
-				expect(subscriptionService.linkAsaasSubscription).not.toHaveBeenCalled();
+				expect(lifecycle.linkAsaasSubscription).not.toHaveBeenCalled();
 			});
 
 			it("should link the Asaas id when Asaas has a subscription for the orphan", async () => {
@@ -241,11 +241,11 @@ describe("CountOlafService", () => {
 
 				await service.run(NOW);
 
-				expect(subscriptionService.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
+				expect(lifecycle.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 				);
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 				expect(warnLog.mock.calls[0]?.join(" ")).toContain(ASAAS_ID);
 			});
 
@@ -259,11 +259,11 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
-				expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 				);
-				expect(subscriptionService.endDiscountIfExhausted).toHaveBeenCalledWith(
+				expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 				);
@@ -278,7 +278,7 @@ describe("CountOlafService", () => {
 
 				await service.run(NOW);
 
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 					"OLAF_ASAAS_INACTIVE",
@@ -289,7 +289,7 @@ describe("CountOlafService", () => {
 			it("should keep reconciling without a warning when the orphan was already linked", async () => {
 				givenLocal(buildOrphan());
 				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
-				subscriptionService.linkAsaasSubscription.mockResolvedValue(false);
+				lifecycle.linkAsaasSubscription.mockResolvedValue(false);
 
 				await service.run(NOW);
 
@@ -306,13 +306,13 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(summary.failed).toBe(1);
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 			});
 
 			it("should count a failure when linking the Asaas id fails", async () => {
 				givenLocal(buildOrphan());
 				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
-				subscriptionService.linkAsaasSubscription.mockRejectedValue(new Error("db down"));
+				lifecycle.linkAsaasSubscription.mockRejectedValue(new Error("db down"));
 
 				const summary = await service.run(NOW);
 
@@ -339,7 +339,7 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(paymentService.findSubscriptionByExternalReference).not.toHaveBeenCalled();
-				expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 				expect(summary.deactivated).toBe(0);
 			});
 
@@ -351,7 +351,7 @@ describe("CountOlafService", () => {
 					await service.run(NOW);
 
 					expect(paymentService.findSubscriptionByExternalReference).not.toHaveBeenCalled();
-					expect(subscriptionService.deactivate).not.toHaveBeenCalled();
+					expect(lifecycle.deactivate).not.toHaveBeenCalled();
 					expect(paymentService.findSubscription).not.toHaveBeenCalled();
 				},
 			);
@@ -365,7 +365,7 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(paymentService.findSubscription).toHaveBeenCalledWith(ASAAS_ID);
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 					NOT_ON_ASAAS_REASON,
@@ -380,7 +380,7 @@ describe("CountOlafService", () => {
 
 				await service.run(NOW);
 
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 					NOT_ON_ASAAS_REASON,
@@ -395,7 +395,7 @@ describe("CountOlafService", () => {
 
 					const summary = await service.run(NOW);
 
-					expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+					expect(lifecycle.deactivate).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_ID,
 						`OLAF_ASAAS_${status}`,
@@ -409,7 +409,7 @@ describe("CountOlafService", () => {
 			it("should not count the subscription when it was already ended locally", async () => {
 				givenLocal(buildLocal());
 				paymentService.findSubscription.mockResolvedValue(null);
-				subscriptionService.deactivate.mockResolvedValue(false);
+				lifecycle.deactivate.mockResolvedValue(false);
 
 				const summary = await service.run(NOW);
 
@@ -487,8 +487,8 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
-				expect(subscriptionService.endDiscountIfExhausted).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.endDiscountIfExhausted).not.toHaveBeenCalled();
 				expect(summary).toEqual({
 					checked: 1,
 					activated: 0,
@@ -507,8 +507,8 @@ describe("CountOlafService", () => {
 
 				await service.run(NOW);
 
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
-				expect(subscriptionService.endDiscountIfExhausted).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.endDiscountIfExhausted).not.toHaveBeenCalled();
 			});
 
 			it.each(["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"])(
@@ -519,11 +519,11 @@ describe("CountOlafService", () => {
 
 					const summary = await service.run(NOW);
 
-					expect(subscriptionService.activateFromPayment).toHaveBeenCalledWith(
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_ID,
 					);
-					expect(subscriptionService.endDiscountIfExhausted).toHaveBeenCalledWith(
+					expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_ID,
 					);
@@ -541,9 +541,9 @@ describe("CountOlafService", () => {
 				await service.run(NOW);
 
 				const recorded = paymentRecords.recordFromWebhook.mock.invocationCallOrder[0] ?? 0;
-				const activated = subscriptionService.activateFromPayment.mock.invocationCallOrder[0] ?? 0;
+				const activated = lifecycle.activateFromPayment.mock.invocationCallOrder[0] ?? 0;
 				const discount =
-					subscriptionService.endDiscountIfExhausted.mock.invocationCallOrder[0] ?? 0;
+					lifecycle.endDiscountIfExhausted.mock.invocationCallOrder[0] ?? 0;
 				expect(recorded).toBeLessThan(activated);
 				expect(activated).toBeLessThan(discount);
 			});
@@ -553,12 +553,12 @@ describe("CountOlafService", () => {
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
 				]);
-				subscriptionService.activateFromPayment.mockResolvedValue(false);
+				lifecycle.activateFromPayment.mockResolvedValue(false);
 
 				const summary = await service.run(NOW);
 
 				expect(summary.activated).toBe(0);
-				expect(subscriptionService.endDiscountIfExhausted).toHaveBeenCalledTimes(1);
+				expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledTimes(1);
 			});
 
 			it.each(["ACTIVE", "EXPIRED"] as const)(
@@ -571,8 +571,8 @@ describe("CountOlafService", () => {
 
 					const summary = await service.run(NOW);
 
-					expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
-					expect(subscriptionService.endDiscountIfExhausted).toHaveBeenCalledWith(
+					expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
+					expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(
 						SUBSCRIPTION_ID,
 						ASAAS_ID,
 					);
@@ -595,7 +595,7 @@ describe("CountOlafService", () => {
 
 				expect(summary.failed).toBe(1);
 				expect(summary.deactivated).toBe(1);
-				expect(subscriptionService.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledWith(
 					OTHER_SUBSCRIPTION_ID,
 					"sub_fake_2",
 					NOT_ON_ASAAS_REASON,
@@ -624,7 +624,7 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(summary.failed).toBe(1);
-				expect(subscriptionService.activateFromPayment).not.toHaveBeenCalled();
+				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 			});
 
 			it("should count a failure when ending the discount fails", async () => {
@@ -632,7 +632,7 @@ describe("CountOlafService", () => {
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
 				]);
-				subscriptionService.endDiscountIfExhausted.mockRejectedValue("asaas down");
+				lifecycle.endDiscountIfExhausted.mockRejectedValue("asaas down");
 
 				const summary = await service.run(NOW);
 
@@ -643,7 +643,7 @@ describe("CountOlafService", () => {
 			it("should count a failure when the local deactivation throws", async () => {
 				givenLocal(buildLocal());
 				paymentService.findSubscription.mockResolvedValue(null);
-				subscriptionService.deactivate.mockRejectedValue(new Error("db down"));
+				lifecycle.deactivate.mockRejectedValue(new Error("db down"));
 
 				const summary = await service.run(NOW);
 
@@ -664,7 +664,7 @@ describe("CountOlafService", () => {
 
 			await service.run();
 
-			expect(subscriptionService.deactivate).toHaveBeenCalledTimes(1);
+			expect(lifecycle.deactivate).toHaveBeenCalledTimes(1);
 			vi.useRealTimers();
 		});
 	});

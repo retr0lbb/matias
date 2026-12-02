@@ -1,9 +1,6 @@
 import {
-	BadGatewayException,
 	BadRequestException,
 	ConflictException,
-	forwardRef,
-	Inject,
 	Injectable,
 	InternalServerErrorException,
 	Logger,
@@ -11,7 +8,7 @@ import {
 	UnauthorizedException,
 } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
-import { and, count, eq, gt, inArray, isNotNull, isNull, not, or, type SQL } from "drizzle-orm";
+import { and, count, eq, gt, isNotNull, isNull, not, or, type SQL } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { paymentTables } from "../db/schemas/payments.js";
 import { planTable } from "../db/schemas/plans.js";
@@ -25,10 +22,10 @@ import {
 	CLEANUP_STATUS_ENUM,
 	MrBeliargeService,
 } from "../shared/crons/mr_beliarge/beliarge.service.js";
+import { SubscriptionLifecycleService } from "../shared/services/subscription-lifetime.js";
 import { SubscribeDTO } from "./dto/create-subscription.dto.js";
 import { type AsaasCharge, toPaymentRow } from "./payment-record.js";
 import { discountedPrice, MIN_CHARGE_CENTS, toAsaasDiscount } from "./promo-discount.js";
-import { matchSubscription } from "./subscription-match.js";
 
 /**
  * How long an unpaid intent keeps its promo-code reservation. After that its
@@ -54,9 +51,8 @@ export class SubscriptionService {
 	constructor(
 		@InjectDrizzle() private readonly db: NodePgDatabase,
 		private readonly paymentService: PaymentService,
-		// MrBeliargeService also injects this service, so both sides use forwardRef.
-		@Inject(forwardRef(() => MrBeliargeService))
 		private readonly beliarge: MrBeliargeService,
+		private readonly subLifetime: SubscriptionLifecycleService,
 	) {}
 
 	async createSubscription(user: User, payload: SubscribeDTO) {
@@ -66,7 +62,7 @@ export class SubscriptionService {
 		const [plann] = await this.db.select().from(planTable).where(eq(planTable.id, payload.planId));
 
 		// is_active null is hidden by listPlans too; below the minimum Asaas refuses the charge.
-		if (!plann || plann.is_active !== true || plann.price < MIN_CHARGE_CENTS) {
+		if (plann?.is_active !== true || plann.price < MIN_CHARGE_CENTS) {
 			throw new BadRequestException("Cannot subscribe to this plan");
 		}
 
@@ -153,12 +149,7 @@ export class SubscriptionService {
 					const [redeemed] = await tx
 						.select({ count: count() })
 						.from(promoCodeRedemptions)
-						.where(
-							and(
-								eq(promoCodeRedemptions.promoCodeId, coupon.id),
-								countsAgainstLimits(),
-							),
-						);
+						.where(and(eq(promoCodeRedemptions.promoCodeId, coupon.id), countsAgainstLimits()));
 
 					if (redeemed.count >= coupon.maxRedemptionsGlobal) {
 						throw new BadRequestException("Maximum global request for this code");
@@ -379,66 +370,6 @@ export class SubscriptionService {
 	}
 
 	/**
-	 * Stores the Asaas subscription id on a local subscription that has none
-	 * (an orphan left by a failed createSubscription). Returns false when the
-	 * row is gone or already has an Asaas id.
-	 */
-	async linkAsaasSubscription(id: string, asaasSubscriptionId: string): Promise<boolean> {
-		const linked = await this.db
-			.update(subscriptionTable)
-			.set({ asaasSubscriptionId })
-			.where(and(eq(subscriptionTable.id, id), isNull(subscriptionTable.asaasSubscriptionId)))
-			.returning({ id: subscriptionTable.id });
-
-		return linked.length > 0;
-	}
-
-	/**
-	 * Activates the PENDING subscription a paid Asaas charge belongs to and
-	 * moves the user to the plan. `externalReference` is the local subscription
-	 * id we sent to Asaas; when it is missing or not ours, the Asaas subscription
-	 * id is used instead. Returns false when there is nothing to activate
-	 * (unknown reference, or already activated by an earlier delivery).
-	 */
-	async activateFromPayment(
-		externalReference: string | null | undefined,
-		asaasSubscriptionId?: string | null,
-	): Promise<boolean> {
-		const match = matchSubscription(externalReference, asaasSubscriptionId);
-		if (!match) return false;
-
-		return this.db.transaction(async (tx) => {
-			const [activated] = await tx
-				.update(subscriptionTable)
-				.set({ status: "ACTIVE", subscribedAt: new Date() })
-				.where(and(match, eq(subscriptionTable.status, "PENDING")))
-				.returning();
-
-			if (!activated) return false;
-
-			// The first payment is what turns a reserved promo code into a used one.
-			await tx
-				.update(promoCodeRedemptions)
-				.set({ status: "APPLIED", redeemedAt: new Date() })
-				.where(
-					and(
-						eq(promoCodeRedemptions.subscriptionId, activated.id),
-						eq(promoCodeRedemptions.status, "PENDING"),
-					),
-				);
-
-			// Limits come from the subscription's plan (UsageService.resolvePlan);
-			// the new plan's usage cycle starts today.
-			await tx
-				.update(userTable)
-				.set({ cycleAnchorAt: new Date() })
-				.where(eq(userTable.id, activated.user_id));
-
-			return true;
-		});
-	}
-
-	/**
 	 * Moves a past due (`EXPIRED`) subscription back to ACTIVE when its overdue
 	 * charge is finally paid. The user never left the plan, so only the
 	 * subscription changes. Returns false when there is nothing past due.
@@ -447,7 +378,7 @@ export class SubscriptionService {
 		externalReference: string | null | undefined,
 		asaasSubscriptionId?: string | null,
 	): Promise<boolean> {
-		const match = matchSubscription(externalReference, asaasSubscriptionId);
+		const match = this.subLifetime.matchSubscription(externalReference, asaasSubscriptionId);
 		if (!match) return false;
 
 		const [reactivated] = await this.db
@@ -468,7 +399,7 @@ export class SubscriptionService {
 		externalReference: string | null | undefined,
 		asaasSubscriptionId?: string | null,
 	): Promise<boolean> {
-		const match = matchSubscription(externalReference, asaasSubscriptionId);
+		const match = this.subLifetime.matchSubscription(externalReference, asaasSubscriptionId);
 		if (!match) return false;
 
 		const [pastDue] = await this.db
@@ -481,44 +412,6 @@ export class SubscriptionService {
 	}
 
 	/**
-	 * Ends a live subscription (refund, chargeback, cancellation on Asaas) and
-	 * moves the user back to the free plan. Returns false when there is no live
-	 * subscription to end.
-	 */
-	async deactivate(
-		externalReference: string | null | undefined,
-		asaasSubscriptionId: string | null | undefined,
-		reason: string,
-	): Promise<boolean> {
-		const match = matchSubscription(externalReference, asaasSubscriptionId);
-		if (!match) return false;
-
-		return this.db.transaction(async (tx) => {
-			const [ended] = await tx
-				.update(subscriptionTable)
-				.set({ status: "INACTIVE", cancelledAt: new Date(), cancelReason: reason })
-				.where(and(match, inArray(subscriptionTable.status, ["PENDING", "ACTIVE", "EXPIRED"])))
-				.returning();
-
-			if (!ended) return false;
-			// The user has no live subscription now, so UsageService falls back to the free plan.
-
-			// A revoked redemption no longer counts toward the limits of the code.
-			await tx
-				.update(promoCodeRedemptions)
-				.set({ status: "REVOKED" })
-				.where(
-					and(
-						eq(promoCodeRedemptions.subscriptionId, ended.id),
-						inArray(promoCodeRedemptions.status, ["PENDING", "APPLIED"]),
-					),
-				);
-
-			return true;
-		});
-	}
-
-	/**
 	 * Removes the promo discount from the Asaas subscription once every
 	 * discounted cycle was paid, so the next charges are the full price. Meant to
 	 * run after a paid charge was stored in `payments`. Returns false when there
@@ -526,58 +419,6 @@ export class SubscriptionService {
 	 * discounted cycles still left. An Asaas failure is thrown and nothing is
 	 * marked, so the next delivery of the event tries again.
 	 */
-	async endDiscountIfExhausted(
-		externalReference: string | null | undefined,
-		asaasSubscriptionId?: string | null,
-	): Promise<boolean> {
-		const match = matchSubscription(externalReference, asaasSubscriptionId);
-		if (!match) return false;
-
-		const [subscription] = await this.db
-			.select({
-				id: subscriptionTable.id,
-				asaasSubscriptionId: subscriptionTable.asaasSubscriptionId,
-			})
-			.from(subscriptionTable)
-			.where(match)
-			.limit(1);
-		if (!subscription?.asaasSubscriptionId) return false;
-
-		const [redemption] = await this.db
-			.select()
-			.from(promoCodeRedemptions)
-			.where(
-				and(
-					eq(promoCodeRedemptions.subscriptionId, subscription.id),
-					eq(promoCodeRedemptions.status, "APPLIED"),
-					isNull(promoCodeRedemptions.discountRemovedAt),
-				),
-			)
-			.limit(1);
-		if (!redemption?.discountType) return false;
-
-		// One row per charge, so a card's CONFIRMED + RECEIVED pair counts once.
-		const [paid] = await this.db
-			.select({ count: count() })
-			.from(paymentTables)
-			.where(
-				and(eq(paymentTables.subscriptionId, subscription.id), eq(paymentTables.status, "PAID")),
-			);
-		if ((paid?.count ?? 0) < redemption.durationInCicle) return false;
-
-		await this.paymentService.updateSubscription(subscription.asaasSubscriptionId, {
-			discount: { value: 0, dueDateLimitDays: 0, type: redemption.discountType },
-			updatePendingPayments: true,
-		});
-
-		await this.db
-			.update(promoCodeRedemptions)
-			.set({ discountRemovedAt: new Date() })
-			.where(eq(promoCodeRedemptions.id, redemption.id));
-
-		return true;
-	}
-
 	async listPlans() {
 		const plans = await this.db.select().from(planTable).where(eq(planTable.is_active, true));
 		return plans;

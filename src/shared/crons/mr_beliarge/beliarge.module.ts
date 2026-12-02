@@ -1,11 +1,11 @@
-import { forwardRef, Module } from "@nestjs/common";
+import { Module } from "@nestjs/common";
 import { PaymentModule } from "../../../payment/payment.module.js";
-import { SubscriptionModule } from "../../../subscription/subscription.module.js";
+import { SharedModule } from "../../shared.module.js";
 import { MrBeliargeJob } from "./beliarge.job.js";
 import { MrBeliargeService } from "./beliarge.service.js";
 
 @Module({
-	imports: [PaymentModule, forwardRef(() => SubscriptionModule)],
+	imports: [PaymentModule, SharedModule],
 	providers: [MrBeliargeService, MrBeliargeJob],
 	exports: [MrBeliargeService],
 })

@@ -1,12 +1,12 @@
-import { forwardRef, Inject, Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger } from "@nestjs/common";
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, eq, inArray, lt, min } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { paymentTables } from "../../../db/schemas/payments.js";
-import type { AsaasSubscription } from "../../../payment/dto/asaas-subscription.dto.js";
 import { Subscription, subscriptionTable } from "../../../db/schemas/subscriptions.js";
+import type { AsaasSubscription } from "../../../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../../../payment/payment.service.js";
-import { SubscriptionService } from "../../../subscription/subscription.service.js";
+import { SubscriptionLifecycleService } from "../../services/subscription-lifetime.js";
 
 /** Days an overdue charge may stay unpaid before the subscription ends. */
 export const GRACE_DAYS = 3;
@@ -56,9 +56,7 @@ export class MrBeliargeService {
 	constructor(
 		@InjectDrizzle() private readonly db: NodePgDatabase,
 		private readonly paymentService: PaymentService,
-		// SubscriptionService also injects this service, so both sides use forwardRef.
-		@Inject(forwardRef(() => SubscriptionService))
-		private readonly subscriptionService: SubscriptionService,
+		private readonly subCycle: SubscriptionLifecycleService,
 	) {}
 
 	/**
@@ -100,7 +98,7 @@ export class MrBeliargeService {
 					await this.paymentService.deactivateSubscription(subscription.asaasSubscriptionId);
 				}
 
-				const ended = await this.subscriptionService.deactivate(
+				const ended = await this.subCycle.deactivate(
 					subscription.id,
 					subscription.asaasSubscriptionId,
 					BELIARGE_REASON,
@@ -142,7 +140,7 @@ export class MrBeliargeService {
 			}
 
 			asaasSubscriptionId = remote.id;
-			await this.subscriptionService.linkAsaasSubscription(sub.id, asaasSubscriptionId);
+			await this.subCycle.linkAsaasSubscription(sub.id, asaasSubscriptionId);
 		} else {
 			remote = await this.paymentService.findSubscription(asaasSubscriptionId);
 			if (remote === null || remote === undefined) {
@@ -155,7 +153,7 @@ export class MrBeliargeService {
 		const payments = await this.paymentService.listSubscriptionPayments(asaasSubscriptionId);
 
 		if (payments.some((p) => PAID_STATUSES.has(p.status))) {
-			const activated = await this.subscriptionService.activateFromPayment(
+			const activated = await this.subCycle.activateFromPayment(
 				remote.externalReference,
 				asaasSubscriptionId,
 			);
