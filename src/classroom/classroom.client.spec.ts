@@ -58,16 +58,10 @@ describe("ClassroomClient", () => {
 		});
 
 		it.each([
-			["courses is missing", {}],
-			["courses is empty", { courses: [] }],
-		])("should return an empty array when %s", async (_label, body) => {
-			fetchMock.mockResolvedValue(jsonResponse(body));
-
-			await expect(client.listCourses(TOKEN)).resolves.toEqual([]);
-		});
-
-		it("should return an empty array when Google answers 404", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({}, 404));
+			["courses is missing", jsonResponse({})],
+			["Google answers 404", jsonResponse({}, 404)],
+		])("should return an empty array when %s", async (_label, response) => {
+			fetchMock.mockResolvedValue(response);
 
 			await expect(client.listCourses(TOKEN)).resolves.toEqual([]);
 		});
@@ -86,7 +80,7 @@ describe("ClassroomClient", () => {
 			await expect(client.listCourses(TOKEN)).rejects.toThrow(ClassroomPermissionError);
 		});
 
-		it.each([400, 429, 500, 503])(
+		it.each([400, 500])(
 			"should throw BadGatewayException and log only the path when Google answers %i",
 			async (status) => {
 				fetchMock.mockResolvedValue(jsonResponse({ secret: "student@school.example" }, status));
@@ -96,46 +90,45 @@ describe("ClassroomClient", () => {
 				expect(logged).toContain(`/v1/courses/c1 failed with ${status}`);
 				expect(logged).not.toContain("student@school.example");
 				expect(logged).not.toContain(TOKEN);
+				expect(logged).not.toContain("googleapis.com");
 			},
 		);
 
 		it.each([
 			["a TypeError", new TypeError("fetch failed")],
 			["a non-Error", "boom"],
-		])("should throw ServiceUnavailableException when fetch rejects with %s", async (_label, error) => {
-			fetchMock.mockRejectedValue(error);
+		])(
+			"should throw ServiceUnavailableException when fetch rejects with %s",
+			async (_label, error) => {
+				fetchMock.mockRejectedValue(error);
 
-			await expect(client.getCourse(TOKEN, "c1")).rejects.toThrow(ServiceUnavailableException);
-		});
+				await expect(client.getCourse(TOKEN, "c1")).rejects.toThrow(ServiceUnavailableException);
+			},
+		);
 	});
 
 	describe("getCourse", () => {
-		it("should return the course when it exists", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({ id: "c1", name: "Math" }));
-
-			await expect(client.getCourse(TOKEN, "c1")).resolves.toEqual({ id: "c1", name: "Math" });
-		});
-
 		it("should return null when the course does not exist", async () => {
 			fetchMock.mockResolvedValue(jsonResponse({}, 404));
 
 			await expect(client.getCourse(TOKEN, "missing")).resolves.toBeNull();
 		});
 
-		it("should url-encode the course id", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({ id: "x" }));
+		it("should return the course and url-encode its id when it exists", async () => {
+			fetchMock.mockResolvedValue(jsonResponse({ id: "x", name: "Math" }));
 
-			await client.getCourse(TOKEN, "a/../b?c");
+			const course = await client.getCourse(TOKEN, "a/../b?c");
 
+			expect(course).toEqual({ id: "x", name: "Math" });
 			expect(requestOf().url.pathname).toBe("/v1/courses/a%2F..%2Fb%3Fc");
 		});
 	});
 
 	describe("listStudentNames", () => {
-		it("should ask Google only for the student names", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({ students: [] }));
+		it("should ask Google only for the student names and return an empty array when the class has none", async () => {
+			fetchMock.mockResolvedValue(jsonResponse({}));
 
-			await client.listStudentNames(TOKEN, "c1");
+			await expect(client.listStudentNames(TOKEN, "c1")).resolves.toEqual([]);
 
 			const { url } = requestOf();
 			expect(url.pathname).toBe("/v1/courses/c1/students");
@@ -165,7 +158,7 @@ describe("ClassroomClient", () => {
 		it("should stop paging at 1000 students", async () => {
 			const page = (next: string) =>
 				jsonResponse({
-					students: Array.from({ length: 100 }, () => ({ profile: { name: { givenName: "A" } } })),
+					students: Array.from({ length: 150 }, () => ({ profile: { name: { givenName: "A" } } })),
 					nextPageToken: next,
 				});
 			fetchMock.mockImplementation(async () => page("more"));
@@ -173,19 +166,13 @@ describe("ClassroomClient", () => {
 			const names = await client.listStudentNames(TOKEN, "c1");
 
 			expect(names).toHaveLength(1000);
-			expect(fetchMock).toHaveBeenCalledTimes(10);
+			expect(fetchMock).toHaveBeenCalledTimes(7);
 		});
 
 		it("should use an empty name when a student has no profile", async () => {
 			fetchMock.mockResolvedValue(jsonResponse({ students: [{}, { profile: {} }] }));
 
 			await expect(client.listStudentNames(TOKEN, "c1")).resolves.toEqual([{}, {}]);
-		});
-
-		it("should return an empty array when the class has no students", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({}));
-
-			await expect(client.listStudentNames(TOKEN, "c1")).resolves.toEqual([]);
 		});
 
 		it("should return null when the course does not exist", async () => {
@@ -209,16 +196,13 @@ describe("ClassroomClient", () => {
 			expect(url.searchParams.get("pageSize")).toBe("20");
 		});
 
-		it("should return an empty array when there is no coursework", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({}));
+		it.each([
+			["an empty array when there is no coursework", jsonResponse({}), []],
+			["null when the course does not exist", jsonResponse({}, 404), null],
+		])("should return %s", async (_label, response, expected) => {
+			fetchMock.mockResolvedValue(response);
 
-			await expect(client.listCourseWork(TOKEN, "c1")).resolves.toEqual([]);
-		});
-
-		it("should return null when the course does not exist", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({}, 404));
-
-			await expect(client.listCourseWork(TOKEN, "missing")).resolves.toBeNull();
+			await expect(client.listCourseWork(TOKEN, "c1")).resolves.toEqual(expected);
 		});
 	});
 

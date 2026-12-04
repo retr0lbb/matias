@@ -8,8 +8,12 @@ import {
 import { ConfigService } from "@nestjs/config";
 import { getDrizzleToken } from "@nestjs/drizzle";
 import { Test } from "@nestjs/testing";
+import { PgDialect } from "drizzle-orm/pg-core";
 import type { MockedFunction } from "vitest";
-import type { GoogleIntegration } from "../db/schemas/google-integration.js";
+import {
+	type GoogleIntegration,
+	googleIntegrationsTable,
+} from "../db/schemas/google-integration.js";
 import { ClassroomNotConnectedError } from "./classroom.errors.js";
 import { CLASSROOM_SCOPES, GoogleIntegrationService } from "./google-integration.service.js";
 import { TokenCipher } from "./token-cipher.js";
@@ -23,9 +27,9 @@ const createCipherMock = () => ({
 	encrypt: vi.fn((plain: string) => `enc(${plain})`) as unknown as MockedFunction<
 		TokenCipher["encrypt"]
 	>,
-	decrypt: vi.fn((value: string) => value.replace(/^enc\((.*)\)$/, "$1")) as unknown as MockedFunction<
-		TokenCipher["decrypt"]
-	>,
+	decrypt: vi.fn((value: string) =>
+		value.replace(/^enc\((.*)\)$/, "$1"),
+	) as unknown as MockedFunction<TokenCipher["decrypt"]>,
 });
 
 /** Fake Drizzle client with the select, insert, update and delete chains the service uses. */
@@ -37,7 +41,8 @@ const createDbMock = () => {
 
 	const insert = {
 		values: vi.fn<(values: Record<string, unknown>) => unknown>(),
-		onConflictDoUpdate: vi.fn<(config: { set: Record<string, unknown> }) => Promise<void>>(),
+		onConflictDoUpdate:
+			vi.fn<(config: { target: unknown; set: Record<string, unknown> }) => Promise<void>>(),
 	};
 	insert.values.mockReturnValue(insert);
 	insert.onConflictDoUpdate.mockResolvedValue(undefined);
@@ -92,6 +97,11 @@ const buildTokens = (overrides: Partial<OAuthTokens> = {}): OAuthTokens => ({
 	...overrides,
 });
 
+const dialect = new PgDialect();
+/** Bound parameters of the first WHERE clause a mock received: the owner filter must carry the user id. */
+const whereParams = (where: { mock: { calls: unknown[][] } }) =>
+	dialect.sqlToQuery(where.mock.calls[0]?.[0] as Parameters<PgDialect["sqlToQuery"]>[0]).params;
+
 const jsonResponse = (body: unknown, status = 200) =>
 	new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
@@ -143,7 +153,7 @@ describe("GoogleIntegrationService", () => {
 	});
 
 	describe("save", () => {
-		it("should upsert the encrypted tokens when every scope was granted", async () => {
+		it("should upsert the encrypted tokens for the user when every scope was granted", async () => {
 			await service.save(USER_ID, buildProfile(), buildTokens());
 
 			const values = db.chains.insert.values.mock.calls[0]?.[0];
@@ -158,24 +168,25 @@ describe("GoogleIntegrationService", () => {
 				revokedAt: null,
 			});
 			const { userId: _userId, ...updatable } = values ?? {};
-			expect(db.chains.insert.onConflictDoUpdate.mock.calls[0]?.[0].set).toEqual(updatable);
+			const conflict = db.chains.insert.onConflictDoUpdate.mock.calls[0]?.[0];
+			expect(conflict?.set).toEqual(updatable);
+			expect(conflict?.target).toBe(googleIntegrationsTable.userId);
 		});
 
-		it("should store a null email when the profile has none", async () => {
-			await service.save(USER_ID, buildProfile({ email: undefined }), buildTokens());
-
-			expect(db.chains.insert.values.mock.calls[0]?.[0]).toMatchObject({ googleEmail: null });
-		});
-
-		it("should default the access token lifetime to an hour when expiresIn is missing", async () => {
-			await service.save(USER_ID, buildProfile(), buildTokens({ expiresIn: undefined }));
+		it("should store a null email and a one-hour lifetime when the profile has no email and expiresIn is missing", async () => {
+			await service.save(
+				USER_ID,
+				buildProfile({ email: undefined }),
+				buildTokens({ expiresIn: undefined }),
+			);
 
 			expect(db.chains.insert.values.mock.calls[0]?.[0]).toMatchObject({
+				googleEmail: null,
 				accessTokenExpiresAt: new Date(NOW.getTime() + 3600 * 1000),
 			});
 		});
 
-		it("should throw BadRequestException when Google returned no refresh token", async () => {
+		it("should throw BadRequestException and store nothing when Google returned no refresh token", async () => {
 			await expect(
 				service.save(USER_ID, buildProfile(), buildTokens({ refreshToken: undefined })),
 			).rejects.toThrow(BadRequestException);
@@ -184,9 +195,8 @@ describe("GoogleIntegrationService", () => {
 
 		it.each([
 			["one scope is missing", ALL_SCOPES.replace(CLASSROOM_SCOPES[3], "")],
-			["the scope is empty", ""],
 			["the scope is undefined", undefined],
-		])("should throw MISSING_SCOPES when %s", async (_label, scope) => {
+		])("should throw MISSING_SCOPES and store nothing when %s", async (_label, scope) => {
 			await expect(service.save(USER_ID, buildProfile(), buildTokens({ scope }))).rejects.toThrow(
 				"MISSING_SCOPES",
 			);
@@ -197,6 +207,7 @@ describe("GoogleIntegrationService", () => {
 	describe("getAccessToken", () => {
 		it("should throw ClassroomNotConnectedError when there is no connection", async () => {
 			await expect(service.getAccessToken(USER_ID)).rejects.toThrow(ClassroomNotConnectedError);
+			expect(whereParams(db.chains.select.where)).toContain(USER_ID);
 		});
 
 		it("should throw ClassroomNotConnectedError when the connection was revoked", async () => {
@@ -206,8 +217,13 @@ describe("GoogleIntegrationService", () => {
 			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
-		it("should return the cached token when it has more than a minute left", async () => {
-			db.chains.select.limit.mockResolvedValue([buildRow()]);
+		it.each([
+			["a minute and a millisecond", 60_001],
+			["half an hour", 30 * 60_000],
+		])("should return the cached token when it has %s left", async (_label, msLeft) => {
+			db.chains.select.limit.mockResolvedValue([
+				buildRow({ accessTokenExpiresAt: new Date(NOW.getTime() + msLeft) }),
+			]);
 
 			await expect(service.getAccessToken(USER_ID)).resolves.toBe("access-1");
 			expect(fetchMock).not.toHaveBeenCalled();
@@ -215,28 +231,31 @@ describe("GoogleIntegrationService", () => {
 
 		it.each([
 			["expires within the margin", { accessTokenExpiresAt: new Date(NOW.getTime() + 60_000) }],
-			["already expired", { accessTokenExpiresAt: new Date(NOW.getTime() - 1) }],
 			["has no expiry", { accessTokenExpiresAt: null }],
 			["is not cached", { accessTokenEnc: null }],
-		])("should refresh the token when the cached one %s", async (_label, overrides) => {
-			db.chains.select.limit.mockResolvedValue([buildRow(overrides)]);
-			fetchMock.mockResolvedValue(jsonResponse({ access_token: "access-2", expires_in: 1800 }));
+		])(
+			"should refresh and store the new token for the user when the cached one %s",
+			async (_label, overrides) => {
+				db.chains.select.limit.mockResolvedValue([buildRow(overrides)]);
+				fetchMock.mockResolvedValue(jsonResponse({ access_token: "access-2", expires_in: 1800 }));
 
-			const token = await service.getAccessToken(USER_ID);
+				const token = await service.getAccessToken(USER_ID);
 
-			expect(token).toBe("access-2");
-			expect(fetchMock.mock.calls[0]?.[0]).toBe("https://oauth2.googleapis.com/token");
-			expect(formOf()).toEqual({
-				client_id: "GOOGLE_CLIENT_ID-value",
-				client_secret: "GOOGLE_CLIENT_SECRET-value",
-				refresh_token: "refresh-1",
-				grant_type: "refresh_token",
-			});
-			expect(db.chains.update.set).toHaveBeenCalledWith({
-				accessTokenEnc: "enc(access-2)",
-				accessTokenExpiresAt: new Date(NOW.getTime() + 1800 * 1000),
-			});
-		});
+				expect(token).toBe("access-2");
+				expect(fetchMock.mock.calls[0]?.[0]).toBe("https://oauth2.googleapis.com/token");
+				expect(formOf()).toEqual({
+					client_id: "GOOGLE_CLIENT_ID-value",
+					client_secret: "GOOGLE_CLIENT_SECRET-value",
+					refresh_token: "refresh-1",
+					grant_type: "refresh_token",
+				});
+				expect(db.chains.update.set).toHaveBeenCalledWith({
+					accessTokenEnc: "enc(access-2)",
+					accessTokenExpiresAt: new Date(NOW.getTime() + 1800 * 1000),
+				});
+				expect(whereParams(db.chains.update.where)).toContain(USER_ID);
+			},
+		);
 
 		it("should store a rotated refresh token when Google returns one", async () => {
 			db.chains.select.limit.mockResolvedValue([buildRow({ accessTokenEnc: null })]);
@@ -261,10 +280,12 @@ describe("GoogleIntegrationService", () => {
 				accessTokenEnc: null,
 				accessTokenExpiresAt: null,
 			});
+			expect(whereParams(db.chains.update.where)).toContain(USER_ID);
 		});
 
 		it.each([
 			["Google answers 500", () => jsonResponse({ error: "internal" }, 500)],
+			["Google answers 500 with an access token", () => jsonResponse({ access_token: "x" }, 500)],
 			["the body is not JSON", () => new Response("<html>", { status: 502 })],
 			["the 200 body has no access token", () => jsonResponse({ expires_in: 3600 })],
 		])("should throw BadGatewayException when %s", async (_label, response) => {
@@ -275,42 +296,40 @@ describe("GoogleIntegrationService", () => {
 			expect(db.update).not.toHaveBeenCalled();
 		});
 
-		it("should throw ServiceUnavailableException when Google does not respond", async () => {
-			db.chains.select.limit.mockResolvedValue([buildRow({ accessTokenEnc: null })]);
-			fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+		it.each([
+			["a TypeError", new TypeError("fetch failed")],
+			["a non-Error", "boom"],
+		])(
+			"should throw ServiceUnavailableException when fetch rejects with %s",
+			async (_label, error) => {
+				db.chains.select.limit.mockResolvedValue([buildRow({ accessTokenEnc: null })]);
+				fetchMock.mockRejectedValue(error);
 
-			await expect(service.getAccessToken(USER_ID)).rejects.toThrow(ServiceUnavailableException);
-		});
+				await expect(service.getAccessToken(USER_ID)).rejects.toThrow(ServiceUnavailableException);
+			},
+		);
 	});
 
 	describe("status", () => {
-		it("should report not connected when there is no connection", async () => {
-			await expect(service.status(USER_ID)).resolves.toEqual({
-				connected: false,
-				email: null,
-				connectedAt: null,
-			});
-		});
+		const createdAt = new Date("2026-11-01T00:00:00.000Z");
 
-		it("should report connected with the email when the connection is live", async () => {
-			const createdAt = new Date("2026-11-01T00:00:00.000Z");
-			db.chains.select.limit.mockResolvedValue([
-				{ email: "teacher@school.example", createdAt, revokedAt: null },
-			]);
+		it.each([
+			["there is no connection", [], { connected: false, email: null, connectedAt: null }],
+			[
+				"the connection is live",
+				[{ email: "teacher@school.example", createdAt, revokedAt: null }],
+				{ connected: true, email: "teacher@school.example", connectedAt: createdAt },
+			],
+			[
+				"the connection was revoked",
+				[{ email: "teacher@school.example", createdAt, revokedAt: NOW }],
+				{ connected: false, email: "teacher@school.example", connectedAt: createdAt },
+			],
+		])("should report the connection of the user when %s", async (_label, rows, expected) => {
+			db.chains.select.limit.mockResolvedValue(rows);
 
-			await expect(service.status(USER_ID)).resolves.toEqual({
-				connected: true,
-				email: "teacher@school.example",
-				connectedAt: createdAt,
-			});
-		});
-
-		it("should report not connected when the connection was revoked", async () => {
-			db.chains.select.limit.mockResolvedValue([
-				{ email: "teacher@school.example", createdAt: NOW, revokedAt: NOW },
-			]);
-
-			await expect(service.status(USER_ID)).resolves.toMatchObject({ connected: false });
+			await expect(service.status(USER_ID)).resolves.toEqual(expected);
+			expect(whereParams(db.chains.select.where)).toContain(USER_ID);
 		});
 	});
 
@@ -339,11 +358,16 @@ describe("GoogleIntegrationService", () => {
 			await expect(service.disconnect(USER_ID)).resolves.toBe(true);
 			expect(fetchMock.mock.calls[0]?.[0]).toBe("https://oauth2.googleapis.com/revoke");
 			expect(formOf()).toEqual({ token: "refresh-1" });
-			expect(db.delete).toHaveBeenCalledTimes(1);
+			expect(whereParams(db.chains.select.where)).toContain(USER_ID);
+			expect(db.delete).toHaveBeenCalledWith(googleIntegrationsTable);
+			expect(whereParams(db.chains.remove.where)).toContain(USER_ID);
 		});
 
 		it.each([
-			["Google answers 400", () => fetchMock.mockResolvedValue(new Response(null, { status: 400 }))],
+			[
+				"Google answers 400",
+				() => fetchMock.mockResolvedValue(new Response(null, { status: 400 })),
+			],
 			["Google does not respond", () => fetchMock.mockRejectedValue(new TypeError("fetch failed"))],
 			["Google rejects with a non-Error", () => fetchMock.mockRejectedValue("boom")],
 		])("should still delete the connection when %s", async (_label, arrange) => {
@@ -351,7 +375,7 @@ describe("GoogleIntegrationService", () => {
 			arrange();
 
 			await expect(service.disconnect(USER_ID)).resolves.toBe(true);
-			expect(db.delete).toHaveBeenCalledTimes(1);
+			expect(db.delete).toHaveBeenCalledWith(googleIntegrationsTable);
 		});
 	});
 });

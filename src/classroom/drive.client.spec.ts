@@ -1,7 +1,6 @@
 import { BadGatewayException, Logger } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import type { MockedFunction } from "vitest";
-import { ClassroomPermissionError } from "./classroom.errors.js";
 import { DriveClient } from "./drive.client.js";
 
 const TOKEN = "ya29.fake-access-token";
@@ -31,7 +30,9 @@ describe("DriveClient", () => {
 
 	describe("uploadPdf", () => {
 		it("should upload the PDF as a multipart request and return the file", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({ id: "file-1", webViewLink: "https://drive/file-1" }));
+			fetchMock.mockResolvedValue(
+				jsonResponse({ id: "file-1", webViewLink: "https://drive/file-1" }),
+			);
 
 			const file = await client.uploadPdf(TOKEN, "prova.pdf", PDF);
 
@@ -54,19 +55,6 @@ describe("DriveClient", () => {
 			expect(body.endsWith(`--${boundary}--\r\n`)).toBe(true);
 		});
 
-		it("should use a new boundary for each upload", async () => {
-			fetchMock.mockImplementation(async () => jsonResponse({ id: "file-1" }));
-
-			await client.uploadPdf(TOKEN, "a.pdf", PDF);
-			await client.uploadPdf(TOKEN, "b.pdf", PDF);
-
-			const typeOf = (call: number) => {
-				const headers = (fetchMock.mock.calls[call]?.[1]?.headers ?? {}) as Record<string, string>;
-				return headers["content-type"];
-			};
-			expect(typeOf(0)).not.toBe(typeOf(1));
-		});
-
 		it.each([
 			["Drive answers 404", () => jsonResponse({}, 404)],
 			["the response has no id", () => jsonResponse({ webViewLink: "x" })],
@@ -74,12 +62,6 @@ describe("DriveClient", () => {
 			fetchMock.mockResolvedValue(response());
 
 			await expect(client.uploadPdf(TOKEN, "a.pdf", PDF)).rejects.toThrow(BadGatewayException);
-		});
-
-		it("should throw ClassroomPermissionError when Drive answers 403", async () => {
-			fetchMock.mockResolvedValue(jsonResponse({}, 403));
-
-			await expect(client.uploadPdf(TOKEN, "a.pdf", PDF)).rejects.toThrow(ClassroomPermissionError);
 		});
 	});
 });

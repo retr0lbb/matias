@@ -80,6 +80,8 @@ describe("TokenCipher", () => {
 		it.each([
 			["an unknown version", "v2:aa:bb:cc"],
 			["missing parts", "v1:aa:bb"],
+			["an empty iv", "v1::bb:cc"],
+			["an empty tag", "v1:aa::cc"],
 			["an empty string", ""],
 		])("should throw when the value has %s", async (_label, value) => {
 			const cipher = await buildCipher(KEY);
