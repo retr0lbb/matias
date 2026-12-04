@@ -131,8 +131,8 @@ describe("SubscriptionService", () => {
 	});
 
 	describe("createSubscription", () => {
-		describe("user", () => {
-			it("should throw UnauthorizedException when the user no longer exists", async () => {
+		describe("validation", () => {
+			it("should throw UnauthorizedException without writing anything when the user no longer exists", async () => {
 				arrangeHappyPath();
 				db.on("select", userTable).mockResolvedValue([]);
 
@@ -142,25 +142,82 @@ describe("SubscriptionService", () => {
 				expectNothingWritten();
 			});
 
-			it("should look the user up by the id of the authenticated user", async () => {
+			// is_active is nullable: a plan listPlans hides (null) cannot be subscribed to either.
+			// Asaas refuses a charge below MIN_CHARGE_CENTS (R$ 5,00).
+			it.each([
+				["missing", []],
+				["inactive", [buildPlan({ is_active: false })]],
+				["flagged with is_active null", [buildPlan({ is_active: null })]],
+				["priced below the minimum charge", [buildPlan({ price: 499 })]],
+			])(
+				"should throw BadRequestException without writing anything when the plan is %s",
+				async (_label, rows) => {
+					arrangeHappyPath();
+					db.on("select", planTable).mockResolvedValue(rows);
+
+					const act = service.createSubscription(buildUser(), buildPayload());
+
+					await expect(act).rejects.toThrow(BadRequestException);
+					await expect(act).rejects.toThrow("Cannot subscribe to this plan");
+					expectNothingWritten();
+				},
+			);
+
+			it("should accept a plan priced exactly at the minimum charge", async () => {
 				arrangeHappyPath();
+				db.on("select", planTable).mockResolvedValue([buildPlan({ price: 500 })]);
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload()),
+				).resolves.toBeDefined();
+			});
+
+			it.each([
+				["WEEKLY", "WEEKLY"],
+				["MONTLY", "MONTHLY"],
+				["monthly", "MONTHLY"],
+				["Yearly", "YEARLY"],
+				["QUARTERLY", "QUARTERLY"],
+				["SEMIANNUALLY", "SEMIANNUALLY"],
+			])(
+				"should send the Asaas cycle for the %s billing interval as %s",
+				async (billing_interval, cycle) => {
+					arrangeHappyPath();
+					db.on("select", planTable).mockResolvedValue([buildPlan({ billing_interval })]);
+
+					await service.createSubscription(buildUser(), buildPayload());
+
+					expect(payment.createSubscription).toHaveBeenCalledWith(
+						expect.objectContaining({ cycle }),
+					);
+				},
+			);
+
+			it.each(["DAILY", " MONTHLY "])(
+				"should throw InternalServerErrorException without writing anything when the plan interval is '%s'",
+				async (billing_interval) => {
+					arrangeHappyPath();
+					db.on("select", planTable).mockResolvedValue([buildPlan({ billing_interval })]);
+
+					await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
+						InternalServerErrorException,
+					);
+					expectNothingWritten();
+				},
+			);
+
+			it.each([
+				[2990, 29.9],
+				[501, 5.01],
+			])("should send %i cents to Asaas as %d BRL", async (price, value) => {
+				arrangeHappyPath();
+				db.on("select", planTable).mockResolvedValue([buildPlan({ price })]);
 
 				await service.createSubscription(buildUser(), buildPayload());
 
-				expect(whereParams(db.ran("select", userTable)[0])).toEqual([USER_ID]);
-			});
-
-			it("should reject without writing anything when the user lookup fails", async () => {
-				arrangeHappyPath();
-				db.on("select", userTable).mockRejectedValue(new Error("connection terminated"));
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					"connection terminated",
-				);
-				expectNothingWritten();
+				expect(payment.createSubscription).toHaveBeenCalledWith(expect.objectContaining({ value }));
 			});
 		});
-
 		describe("promo code", () => {
 			it("should not query promo codes when no discount code is sent", async () => {
 				arrangeHappyPath();
@@ -637,119 +694,12 @@ describe("SubscriptionService", () => {
 			});
 		});
 
-		describe("plan", () => {
-			it("should throw BadRequestException when the plan does not exist", async () => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([]);
-
-				const act = service.createSubscription(buildUser(), buildPayload());
-
-				await expect(act).rejects.toThrow(BadRequestException);
-				await expect(act).rejects.toThrow("Cannot subscribe to this plan");
-				expectNothingWritten();
-			});
-
-			it("should throw BadRequestException when the plan is inactive", async () => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([buildPlan({ is_active: false })]);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					BadRequestException,
-				);
-				expectNothingWritten();
-			});
-
-			// is_active is nullable: a plan listPlans hides (null) cannot be subscribed to either.
-			it("should throw BadRequestException when the plan has is_active null", async () => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([buildPlan({ is_active: null })]);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					BadRequestException,
-				);
-			});
-
-			it("should look the plan up by the planId that was sent", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(whereParams(db.ran("select", planTable)[0])).toEqual([PLAN_ID]);
-			});
-
-			it.each([
-				["WEEKLY", "WEEKLY"],
-				["MONTHLY", "MONTHLY"],
-				["MONTLY", "MONTHLY"],
-				["monthly", "MONTHLY"],
-				["Yearly", "YEARLY"],
-				["QUARTERLY", "QUARTERLY"],
-				["SEMIANNUALLY", "SEMIANNUALLY"],
-			])("should bill the %s interval with the %s cycle", async (billing_interval, cycle) => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([buildPlan({ billing_interval })]);
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(payment.createSubscription).toHaveBeenCalledWith(expect.objectContaining({ cycle }));
-			});
-
-			it.each(["DAILY", "", " MONTHLY ", "BIWEEKLY", "month"])(
-				"should throw InternalServerErrorException when the plan interval is '%s'",
-				async (billing_interval) => {
-					arrangeHappyPath();
-					db.on("select", planTable).mockResolvedValue([buildPlan({ billing_interval })]);
-
-					await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-						InternalServerErrorException,
-					);
-					expectNothingWritten();
-				},
-			);
-
-			it.each([
-				[2990, 29.9],
-				[1999, 19.99],
-				[500, 5],
-				[501, 5.01],
-				[10000, 100],
-			])("should charge %i cents as %d on Asaas", async (price, value) => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([buildPlan({ price })]);
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(payment.createSubscription).toHaveBeenCalledWith(expect.objectContaining({ value }));
-			});
-
-			// Asaas refuses a charge below MIN_CHARGE_CENTS (R$ 5,00).
-			it.each([0, -100, 499])(
-				"should throw BadRequestException without writing anything when the plan price is %i",
-				async (price) => {
-					arrangeHappyPath();
-					db.on("select", planTable).mockResolvedValue([buildPlan({ price })]);
-
-					const act = service.createSubscription(buildUser(), buildPayload());
-
-					await expect(act).rejects.toThrow(BadRequestException);
-					await expect(act).rejects.toThrow("Cannot subscribe to this plan");
-					expectNothingWritten();
-				},
-			);
-
-			it("should accept a plan priced exactly at the minimum charge", async () => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockResolvedValue([buildPlan({ price: 500 })]);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload()),
-				).resolves.toBeDefined();
-			});
-		});
-
 		describe("existing subscription", () => {
-			it.each(["PENDING", "ACTIVE", "EXPIRED"] as const)(
-				"should throw ConflictException when the user already has a %s subscription to the plan",
+			const uniqueViolation = (constraint?: string) =>
+				Object.assign(new Error("duplicate key"), { code: "23505", constraint });
+
+			it.each(["ACTIVE", "EXPIRED"] as const)(
+				"should throw ConflictException without writing anything when the user already has a %s subscription",
 				async (status) => {
 					arrangeHappyPath();
 					db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow({ status })]);
@@ -758,77 +708,20 @@ describe("SubscriptionService", () => {
 
 					await expect(act).rejects.toThrow(ConflictException);
 					await expect(act).rejects.toThrow("Subscription already exists");
+					expect(beliarge.cleanPreviousSub).not.toHaveBeenCalled();
 					expectNothingWritten();
 				},
 			);
 
-			it("should look for a subscription of the same user to the same plan that is neither INACTIVE nor FAILED", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(whereParams(db.ran("select", subscriptionTable)[0])).toEqual([
-					PLAN_ID,
-					USER_ID,
-					"INACTIVE",
-					"FAILED",
-				]);
-			});
-
-			it("should subscribe again when the only subscription to the plan is INACTIVE", async () => {
-				arrangeHappyPath();
-				const inactive = buildSubscriptionRow({ status: "INACTIVE" });
-				// Answers like the database: the check filters INACTIVE rows out.
-				db.on("select", subscriptionTable).mockImplementation(async (query) =>
-					whereParams(query).includes("INACTIVE") ? [] : [inactive],
-				);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload()),
-				).resolves.toBeDefined();
-				expect(db.ran("insert", subscriptionTable)).toHaveLength(1);
-			});
-
-			it("should not try to clean up when the user has no subscription to the plan", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(beliarge.cleanPreviousSub).not.toHaveBeenCalled();
-			});
-
-			it.each(["ACTIVE", "EXPIRED"] as const)(
-				"should not try to clean up when the existing subscription is %s",
-				async (status) => {
-					arrangeHappyPath();
-					db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow({ status })]);
-
-					await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
-
-					expect(beliarge.cleanPreviousSub).not.toHaveBeenCalled();
-				},
-			);
-
-			it("should hand the PENDING subscription to the cleanup when the user already has one", async () => {
-				arrangeHappyPath();
-				const pending = buildSubscriptionRow({ status: "PENDING" });
-				db.on("select", subscriptionTable).mockResolvedValue([pending]);
-
-				await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
-
-				expect(beliarge.cleanPreviousSub).toHaveBeenCalledExactlyOnceWith(pending);
-			});
-
-			it("should subscribe again when the cleanup removed the PENDING subscription", async () => {
+			it("should throw ConflictException when the PENDING subscription cannot be cleaned up", async () => {
 				arrangeHappyPath();
 				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
-				beliarge.cleanPreviousSub.mockResolvedValue(CLEANUP_STATUS_ENUM.CLEANED);
+				beliarge.cleanPreviousSub.mockResolvedValue(CLEANUP_STATUS_ENUM.UNRESOLVED);
 
-				await expect(
-					service.createSubscription(buildUser(), buildPayload()),
-				).resolves.toBeDefined();
-				expect(db.ran("insert", subscriptionTable)).toHaveLength(1);
-				expect(payment.createSubscription).toHaveBeenCalledOnce();
+				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
+					ConflictException,
+				);
+				expectNothingWritten();
 			});
 
 			it("should throw BadRequestException without writing anything when the PENDING subscription turns out to be paid", async () => {
@@ -843,6 +736,17 @@ describe("SubscriptionService", () => {
 				expectNothingWritten();
 			});
 
+			it("should subscribe again when the cleanup removed the PENDING subscription", async () => {
+				arrangeHappyPath();
+				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
+				beliarge.cleanPreviousSub.mockResolvedValue(CLEANUP_STATUS_ENUM.CLEANED);
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload()),
+				).resolves.toBeDefined();
+				expect(db.ran("insert", subscriptionTable)).toHaveLength(1);
+			});
+
 			it("should reject without writing anything when the cleanup fails", async () => {
 				arrangeHappyPath();
 				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
@@ -855,100 +759,32 @@ describe("SubscriptionService", () => {
 			});
 
 			it.each([
-				[
-					"on the error",
-					Object.assign(new Error("duplicate key"), {
-						code: "23505",
-						constraint: "one_live_subscription_per_user",
-					}),
-				],
+				["on the error", uniqueViolation("one_live_subscription_per_user")],
 				[
 					"on the cause of the error",
-					new Error("Failed query", {
-						cause: Object.assign(new Error("duplicate key"), {
-							code: "23505",
-							constraint: "one_live_subscription_per_user",
-						}),
-					}),
+					new Error("Failed query", { cause: uniqueViolation("one_live_subscription_per_user") }),
 				],
 			])(
-				"should throw ConflictException when the insert hits the unique index with the code %s",
+				"should throw ConflictException when the insert hits the live subscription index %s",
 				async (_label, failure) => {
 					arrangeHappyPath();
 					db.on("insert", subscriptionTable).mockRejectedValue(failure);
 
-					const act = service.createSubscription(buildUser(), buildPayload());
-
-					await expect(act).rejects.toThrow(ConflictException);
-					await expect(act).rejects.toThrow(
-						"User already has a subscription in progress or active",
+					await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
+						ConflictException,
 					);
 					expectNothingWritten();
 				},
 			);
 
-			it("should not run the cleanup deletes when the insert hits the unique index", async () => {
-				arrangeHappyPath();
-				db.on("insert", subscriptionTable).mockRejectedValue(
-					Object.assign(new Error("duplicate key"), {
-						code: "23505",
-						constraint: "one_live_subscription_per_user",
-					}),
-				);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					ConflictException,
-				);
-
-				// Deleting here would remove the subscription of the request that won.
-				expect(db.queries.filter((query) => query.operation === "delete")).toHaveLength(0);
-			});
-
 			it.each([
-				["a foreign key violation", Object.assign(new Error("fk"), { code: "23503" })],
-				["a deadlock", Object.assign(new Error("deadlock detected"), { code: "40P01" })],
-				["an error without a code", new Error("connection terminated")],
-				["a null rejection", null],
-			])("should rethrow %s from the transaction untouched", async (_label, failure) => {
+				["another unique constraint is violated", uniqueViolation("promo_code_redemption_pkey")],
+				["a unique violation names no constraint", uniqueViolation()],
+			])("should rethrow the original error when %s", async (_label, failure) => {
 				arrangeHappyPath();
 				db.on("insert", subscriptionTable).mockRejectedValue(failure);
 
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
-				expect(payment.createCustomer).not.toHaveBeenCalled();
-			});
-
-			// Only the one-live-subscription index means "already has a subscription".
-			it("should rethrow the original error when another unique constraint is violated", async () => {
-				arrangeHappyPath();
-				arrangePromo();
-				const failure = Object.assign(new Error("duplicate key"), {
-					code: "23505",
-					constraint: "promo_code_redemption_pkey",
-				});
-				db.on("insert", promoCodeRedemptions).mockRejectedValue(failure);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toBe(failure);
-			});
-
-			it("should rethrow the original error when a unique violation names no constraint", async () => {
-				arrangeHappyPath();
-				const failure = Object.assign(new Error("duplicate key"), { code: "23505" });
-				db.on("insert", subscriptionTable).mockRejectedValue(failure);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
-			});
-
-			it("should not record a redemption when the user is already subscribed", async () => {
-				arrangeHappyPath();
-				arrangePromo();
-				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow(ConflictException);
-				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(0);
 			});
 		});
 

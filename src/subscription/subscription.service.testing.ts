@@ -57,7 +57,9 @@ export const reservationCutoffOf = (query: QueryRecord | undefined): number => {
 		(value) =>
 			value instanceof Date || (typeof value === "string" && /^\d{4}-\d{2}-\d{2}[T ]/.test(value)),
 	);
-	return param === undefined ? Number.NEGATIVE_INFINITY : new Date(param as Date | string).getTime();
+	return param === undefined
+		? Number.NEGATIVE_INFINITY
+		: new Date(param as Date | string).getTime();
 };
 
 /** Awaitable query builder returned by the fake client. */
@@ -271,7 +273,9 @@ export const buildPromo = (overrides: Partial<PromoRow> = {}): PromoRow => ({
 	...overrides,
 });
 
-export const buildSubscriptionRow = (overrides: Partial<SubscriptionRow> = {}): SubscriptionRow => ({
+export const buildSubscriptionRow = (
+	overrides: Partial<SubscriptionRow> = {},
+): SubscriptionRow => ({
 	id: SUBSCRIPTION_ID,
 	user_id: USER_ID,
 	plan_id: PLAN_ID,
@@ -305,7 +309,9 @@ export const buildAsaasCustomer = (overrides: Partial<AsaasCustomer> = {}): Asaa
 	...overrides,
 });
 
-export const buildAsaasSubscription = (overrides: Partial<AsaasSubscription> = {}): AsaasSubscription => ({
+export const buildAsaasSubscription = (
+	overrides: Partial<AsaasSubscription> = {},
+): AsaasSubscription => ({
 	object: "subscription",
 	id: "sub_fake_1",
 	dateCreated: "2026-11-13",
@@ -347,9 +353,7 @@ export const arrangeStatefulSubscriptions = (db: DbMock) => {
 		const ofUser = rows.filter((row) => params.includes(row.user_id));
 		return query.limit === 1
 			? ofUser.filter((row) => row.customerId !== null)
-			: ofUser.filter(
-					(row) => params.includes(row.plan_id) && !params.includes(row.status ?? ""),
-				);
+			: ofUser.filter((row) => params.includes(row.plan_id) && !params.includes(row.status ?? ""));
 	});
 	db.on("insert", subscriptionTable).mockImplementation(async (query) => {
 		const values = query.values as { user_id: string; plan_id: string };
