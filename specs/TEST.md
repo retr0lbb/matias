@@ -182,14 +182,15 @@ When a spec's scaffolding (mock factories, builders, fixtures) exceeds ~100 line
 
 1. Confirm the exact class(es)/file(s) in scope. Only test those; do not expand the scope on your own.
 2. Read the class under test and its direct dependencies' types/signatures.
-3. List public methods and, for each one, every branch and error path.
-4. Write the spec following sections 5-9.
-5. Run only that spec: `npx vitest run path/to/file.spec.ts`.
-6. Check coverage for that file: `npx vitest run path/to/file.spec.ts --coverage` (scope the report to the file under test if needed via `--coverage.include`). Compare against the coverage baseline measured before your change; any lost branch must be listed and either covered or justified. There is no numeric threshold.
-7. Fix failures. If a test reveals what looks like a **bug in the source**, do not change the source silently: report it and either leave the test failing with a clear note or ask how to proceed.
-8. If a pre-existing spec fails for reasons unrelated to the requested work, **report it** and ask before fixing it.
-9. Run the full unit suite (`npm test`) to confirm nothing else broke, and `npm run lint`.
-10. Summarize: which file was tested, how many tests were added, which edge cases were covered, and anything that could not be covered and why.
+3. If a spec already exists for the file, record the coverage baseline before changing it: `npx vitest run <spec> --coverage --coverage.include=<source file>`. For a new class with no spec, the baseline is n/a.
+4. List public methods and, for each one, its failure paths (every `throw`/`catch`/dependency reject) and essential edge cases.
+5. Write the spec following sections 5-9.
+6. Run only that spec: `npx vitest run path/to/file.spec.ts`.
+7. Check coverage for that file: `npx vitest run path/to/file.spec.ts --coverage` (scope the report to the file under test if needed via `--coverage.include`). Compare against the coverage baseline measured before your change; any lost branch must be listed and either covered or justified. There is no numeric threshold.
+8. Fix failures. If a test reveals what looks like a **bug in the source**, do not change the source silently: report it and either leave the test failing with a clear note or ask how to proceed.
+9. If a pre-existing spec fails for reasons unrelated to the requested work, **report it** and ask before fixing it.
+10. Run the full unit suite (`npm test`) to confirm nothing else broke, and `npm run lint`.
+11. Summarize: which file was tested, how many tests were added, which edge cases were covered, and anything that could not be covered and why.
 
 ## 12. Definition of done
 
