@@ -298,16 +298,54 @@ describe("SubscriptionLifecycleService", () => {
 			expect(whereParams(update)).toEqual([SUBSCRIPTION_ID, "PENDING"]);
 		});
 
-		it("should activate by the Asaas subscription id when the reference is not ours", async () => {
-			arrangeActivation();
-
-			await expect(service.activateFromPayment("056984", "sub_fake_1")).resolves.toBe(true);
-
-			expect(whereParams(db.ran("update", subscriptionTable)[0])).toEqual([
+		it.each([
+			[
+				"a lowercase uuid",
+				SUBSCRIPTION_ID,
+				undefined,
+				'"subscriptions"."id" = $1',
+				SUBSCRIPTION_ID,
+			],
+			[
+				"an uppercase uuid",
+				SUBSCRIPTION_ID.toUpperCase(),
 				"sub_fake_1",
-				"PENDING",
-			]);
-		});
+				'"subscriptions"."id" = $1',
+				SUBSCRIPTION_ID.toUpperCase(),
+			],
+			[
+				"a numeric reference",
+				"056984",
+				"sub_fake_1",
+				'"subscriptions"."asaas_subscription_id" = $1',
+				"sub_fake_1",
+			],
+			[
+				"a uuid with a prefix",
+				`x${SUBSCRIPTION_ID}`,
+				"sub_fake_1",
+				'"subscriptions"."asaas_subscription_id" = $1',
+				"sub_fake_1",
+			],
+			[
+				"a uuid with a trailing space",
+				`${SUBSCRIPTION_ID} `,
+				"sub_fake_1",
+				'"subscriptions"."asaas_subscription_id" = $1',
+				"sub_fake_1",
+			],
+		])(
+			"should match the subscription by the right column when given %s",
+			async (_label, reference, asaasId, column, param) => {
+				arrangeActivation();
+
+				await expect(service.activateFromPayment(reference, asaasId)).resolves.toBe(true);
+
+				const [update] = db.ran("update", subscriptionTable);
+				expect(whereParams(update)).toEqual([param, "PENDING"]);
+				expect(update?.where && dialect.sqlToQuery(update.where).sql).toContain(column);
+			},
+		);
 
 		it("should mark only the PENDING redemption of the activated subscription as APPLIED", async () => {
 			arrangeActivation();
