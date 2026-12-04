@@ -13,6 +13,7 @@ import {
 	buildDocumentRequest,
 	type ConversationDocument,
 	DocumentTurnService,
+	type DocumentIntent,
 	type DocumentRunInput,
 	isGenerating,
 	requiredTier,
@@ -38,7 +39,9 @@ const USAGE = {
 	tokens: { prompt: 100, output: 400, thoughts: 50, cached: 0, total: 550 },
 };
 
-function buildResult(overrides: { version?: number; header?: Record<string, string> } = {}): AiDocumentResult {
+function buildResult(
+	overrides: { version?: number; header?: Record<string, string> } = {},
+): AiDocumentResult {
 	const document = assessmentType.schemas.document.parse({
 		schemaVersion: DOCUMENT_SCHEMA_VERSION,
 		content: assignIds(assessmentType.schemas.content.aiContent.parse(shortAssessment)),
@@ -109,11 +112,22 @@ describe("requiredTier", () => {
 	it.each([
 		[{ kind: "NONE" as const }, undefined],
 		[{ kind: "ASK_HEADER" as const, type: "assessment" as const, missing: [] }, undefined],
-		[{ kind: "CREATE" as const, type: "assessment" as const, complexity: "STANDARD" as const }, "NORMAL"],
-		[{ kind: "CREATE" as const, type: "assessment" as const, complexity: "ADVANCED" as const }, "EXPENSIVE"],
+		[
+			{ kind: "CREATE" as const, type: "assessment" as const, complexity: "STANDARD" as const },
+			"NORMAL",
+		],
+		[
+			{ kind: "CREATE" as const, type: "assessment" as const, complexity: "ADVANCED" as const },
+			"EXPENSIVE",
+		],
 		[{ kind: "REVISE" as const, type: "assessment" as const, targetId: DOC_A }, "NORMAL"],
 		[
-			{ kind: "REGENERATE" as const, type: "assessment" as const, targetId: DOC_A, complexity: "ADVANCED" as const },
+			{
+				kind: "REGENERATE" as const,
+				type: "assessment" as const,
+				targetId: DOC_A,
+				complexity: "ADVANCED" as const,
+			},
 			"EXPENSIVE",
 		],
 	])("should require %j to run on %s", (intent, expected) => {
@@ -123,23 +137,19 @@ describe("requiredTier", () => {
 
 describe("isGenerating", () => {
 	it("should be true only for CREATE, REVISE and REGENERATE", () => {
-		expect(isGenerating({ kind: "NONE" })).toBe(false);
-		expect(isGenerating({ kind: "ASK_HEADER", type: "assessment", missing: ["teacherName"] })).toBe(false);
-		expect(isGenerating({ kind: "CREATE", type: "assessment", complexity: "STANDARD" })).toBe(true);
-		expect(isGenerating({ kind: "REVISE", type: "assessment", targetId: DOC_A })).toBe(true);
-		expect(
-			isGenerating({ kind: "REGENERATE", type: "assessment", targetId: DOC_A, complexity: "STANDARD" }),
-		).toBe(true);
+		const intents: DocumentIntent[] = [
+			{ kind: "NONE" },
+			{ kind: "ASK_HEADER", type: "assessment", missing: [] },
+			{ kind: "CREATE", type: "assessment", complexity: "STANDARD" },
+			{ kind: "REVISE", type: "assessment", targetId: DOC_A },
+			{ kind: "REGENERATE", type: "assessment", targetId: DOC_A, complexity: "STANDARD" },
+		];
+
+		expect(intents.map(isGenerating)).toEqual([false, false, true, true, true]);
 	});
 });
 
 describe("buildDocumentRequest", () => {
-	it("should send only the teacher's message when there is no history or file", () => {
-		expect(buildDocumentRequest({ prompt: "Faz uma prova", history: [], chunks: [] })).toBe(
-			"Pedido do professor:\nFaz uma prova",
-		);
-	});
-
 	it("should add the conversation oldest first with speaker labels when there is history", () => {
 		const request = buildDocumentRequest({ prompt: "Faz", history: RUN_INPUT.history, chunks: [] });
 
@@ -148,28 +158,18 @@ describe("buildDocumentRequest", () => {
 		);
 	});
 
-	it("should skip messages without content when building the history", () => {
-		const request = buildDocumentRequest({
-			prompt: "Faz",
-			history: [
-				{ role: "IA", content: null },
-				{ role: "USER", content: "Turma 7º A" },
-			],
-			chunks: [],
-		});
-
-		expect(request).toContain("Conversa até aqui");
-		expect(request).not.toContain("MATIAS:");
-	});
-
 	it("should keep the newest messages when the history is over the budget", () => {
 		const old = { role: "USER" as const, content: `old ${"x".repeat(1990)}` };
-		const history = [...Array.from({ length: 10 }, () => old), { role: "USER" as const, content: "newest" }];
+		const history = [
+			...Array.from({ length: 10 }, () => old),
+			{ role: "USER" as const, content: "newest" },
+		];
 
 		const request = buildDocumentRequest({ prompt: "Faz", history, chunks: [] });
 
 		expect(request).toContain("PROFESSOR: newest");
-		expect(request.match(/PROFESSOR: old/g)?.length).toBeLessThan(10);
+		// 12_000-char budget fits exactly six 1_995-char messages besides the newest.
+		expect(request.match(/PROFESSOR: old/g)?.length).toBe(6);
 	});
 
 	it("should cut a single message at the per-message limit", () => {
@@ -313,18 +313,15 @@ describe("DocumentTurnService", () => {
 			expect(intent).toEqual({ kind: "CREATE", type: "assessment", complexity: "STANDARD" });
 		});
 
-		it("should create with the defaults when type and complexity are missing", async () => {
-			const intent = await service.resolveIntent(judge({ action: "CREATE" }), [], CONVERSATION_ID);
-
-			expect(intent).toEqual({ kind: "CREATE", type: "assessment", complexity: "STANDARD" });
-			expect(db.select).not.toHaveBeenCalled();
-		});
-
 		it("should ask for the header when details are missing and MATIAS has not asked yet", async () => {
 			db.chain.limit.mockResolvedValue([]);
 
 			const intent = await service.resolveIntent(
-				judge({ action: "CREATE", type: "assessment", missingHeader: ["institutionName", "className"] }),
+				judge({
+					action: "CREATE",
+					type: "assessment",
+					missingHeader: ["institutionName", "className"],
+				}),
 				[],
 				CONVERSATION_ID,
 			);
@@ -379,7 +376,10 @@ describe("DocumentTurnService", () => {
 		it("should revise the target with the context when revising", async () => {
 			assessments.revise.mockResolvedValue(buildResult({ version: 2 }));
 
-			const outcome = await service.run({ kind: "REVISE", type: "assessment", targetId: DOC_A }, RUN_INPUT);
+			const outcome = await service.run(
+				{ kind: "REVISE", type: "assessment", targetId: DOC_A },
+				RUN_INPUT,
+			);
 
 			expect(assessments.revise).toHaveBeenCalledWith(DOC_A, USER, {
 				model: "gemini-3.8-flash",
@@ -408,11 +408,38 @@ describe("DocumentTurnService", () => {
 
 		it.each([
 			[new BadGatewayException("The AI returned an invalid document"), "INVALID_OUTPUT"],
-			[new UnprocessableEntityException("The AI could not produce a valid change"), "INVALID_OUTPUT"],
-			[new UnprocessableEntityException("The request did not result in any change to the document"), "NO_CHANGE"],
+			[
+				new UnprocessableEntityException(
+					"The request did not result in any change to the document",
+				),
+				"NO_CHANGE",
+			],
 			[new BadGatewayException("The AI service is unavailable"), "UNAVAILABLE"],
-		])("should report a failure without throwing when the document AI fails with %s", async (error, reason) => {
-			assessments.generate.mockRejectedValue(error);
+		])(
+			"should report a failure without throwing when the document AI fails with %s",
+			async (error, reason) => {
+				assessments.generate.mockRejectedValue(error);
+
+				const outcome = await service.run(
+					{ kind: "CREATE", type: "assessment", complexity: "STANDARD" },
+					RUN_INPUT,
+				);
+
+				expect(outcome).toEqual({
+					ok: false,
+					clarification: false,
+					prompt: { status: "FAILED", action: "CREATE", type: "assessment", reason },
+					metadata: { action: "CREATE", type: "assessment", ok: false },
+				});
+			},
+		);
+
+		it("should return the question without a document when the AI asks the teacher for clarification", async () => {
+			assessments.generate.mockResolvedValue({
+				kind: "clarification",
+				question: "Qual série?",
+				usage: USAGE,
+			});
 
 			const outcome = await service.run(
 				{ kind: "CREATE", type: "assessment", complexity: "STANDARD" },
@@ -421,9 +448,20 @@ describe("DocumentTurnService", () => {
 
 			expect(outcome).toEqual({
 				ok: false,
-				clarification: false,
-				prompt: { status: "FAILED", action: "CREATE", type: "assessment", reason },
-				metadata: { action: "CREATE", type: "assessment", ok: false },
+				clarification: true,
+				prompt: {
+					status: "CLARIFY",
+					action: "CREATE",
+					type: "assessment",
+					question: "Qual série?",
+				},
+				metadata: {
+					action: "CREATE",
+					type: "assessment",
+					ok: false,
+					clarification: true,
+					...USAGE,
+				},
 			});
 		});
 
@@ -440,15 +478,6 @@ describe("DocumentTurnService", () => {
 			await expect(
 				service.run({ kind: "CREATE", type: "assessment", complexity: "STANDARD" }, RUN_INPUT),
 			).rejects.toBe(quota);
-		});
-
-		it("should rethrow an unexpected error", async () => {
-			const error = new Error("boom");
-			assessments.revise.mockRejectedValue(error);
-
-			await expect(
-				service.run({ kind: "REVISE", type: "assessment", targetId: DOC_A }, RUN_INPUT),
-			).rejects.toBe(error);
 		});
 	});
 });

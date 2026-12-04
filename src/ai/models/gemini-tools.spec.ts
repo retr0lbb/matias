@@ -124,24 +124,6 @@ describe("streamWithTools", () => {
 		expect(generateContentStream).toHaveBeenCalledTimes(1);
 	});
 
-	it("should offer the declarations and send the user message as the first content", async () => {
-		const { client, generateContentStream } = createClient([[chunk([{ text: "ok" }])]]);
-		const { runtime } = createRuntime();
-
-		await collect(streamWithTools(client, buildRequest(), runtime, STARTED_AT));
-
-		const params = generateContentStream.mock.calls[0]?.[0];
-		expect(params?.model).toBe("gemini-test");
-		expect(params?.contents).toEqual([
-			{ role: "user", parts: [{ text: "quais são minhas turmas?" }] },
-		]);
-		expect(params?.config).toEqual({
-			maxOutputTokens: 100,
-			systemInstruction: "sys",
-			tools: [{ functionDeclarations: [DECLARATION] }],
-		});
-	});
-
 	it("should not offer tools when the runtime declares none", async () => {
 		const { client, generateContentStream } = createClient([[chunk([{ text: "ok" }])]]);
 		const { runtime } = createRuntime([]);
@@ -163,6 +145,15 @@ describe("streamWithTools", () => {
 		const chunks = await collect(streamWithTools(client, buildRequest(), runtime, STARTED_AT));
 
 		expect(execute).toHaveBeenCalledWith("classroom_list_courses", { page: 1 });
+		// `contents` is mutated by later rounds, so the first request is checked on model and config.
+		expect(generateContentStream.mock.calls[0]?.[0]).toMatchObject({
+			model: "gemini-test",
+			config: {
+				maxOutputTokens: 100,
+				systemInstruction: "sys",
+				tools: [{ functionDeclarations: [DECLARATION] }],
+			},
+		});
 		expect(chunks.slice(0, -1)).toEqual([
 			{ type: "tool", name: "classroom_list_courses", status: "running" },
 			{ type: "tool", name: "classroom_list_courses", status: "done" },
@@ -217,10 +208,7 @@ describe("streamWithTools", () => {
 	});
 
 	it("should pass empty args and name when the call leaves them out", async () => {
-		const { client } = createClient([
-			[chunk([{ functionCall: {} }])],
-			[chunk([{ text: "ok" }])],
-		]);
+		const { client } = createClient([[chunk([{ functionCall: {} }])], [chunk([{ text: "ok" }])]]);
 		const { runtime, execute } = createRuntime();
 		execute.mockResolvedValue({ error: "UNKNOWN_TOOL" });
 
@@ -243,7 +231,9 @@ describe("streamWithTools", () => {
 
 		expect(generateContentStream).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS + 1);
 		expect(execute).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS);
-		expect(generateContentStream.mock.calls[MAX_TOOL_ROUNDS]?.[0].config).not.toHaveProperty("tools");
+		expect(generateContentStream.mock.calls[MAX_TOOL_ROUNDS]?.[0].config).not.toHaveProperty(
+			"tools",
+		);
 		expect(doneOf(chunks).output_text).toBe("Resposta final");
 	});
 
@@ -251,7 +241,9 @@ describe("streamWithTools", () => {
 		const { client } = createClient([[{} as GenerateContentResponse]]);
 		const { runtime } = createRuntime();
 
-		const response = doneOf(await collect(streamWithTools(client, buildRequest(), runtime, STARTED_AT)));
+		const response = doneOf(
+			await collect(streamWithTools(client, buildRequest(), runtime, STARTED_AT)),
+		);
 
 		expect(response).toMatchObject({
 			messageId: "",
