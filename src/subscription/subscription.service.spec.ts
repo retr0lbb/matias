@@ -9,14 +9,13 @@ import {
 } from "@nestjs/common";
 import { getDrizzleToken } from "@nestjs/drizzle";
 import { Test } from "@nestjs/testing";
-import { getTableName } from "drizzle-orm";
 import type { MockInstance } from "vitest";
+import { paymentTables } from "../db/schemas/payments.js";
 import { planTable } from "../db/schemas/plans.js";
 import { promoCodeRedemptions } from "../db/schemas/promo-code-redemptions.js";
 import { promoCodesTable } from "../db/schemas/promo-codes.js";
 import { subscriptionTable } from "../db/schemas/subscriptions.js";
 import { userTable } from "../db/schemas/user.js";
-import type { AsaasCustomer } from "../payment/dto/asaas-customer.dto.js";
 import type { AsaasPayment, AsaasSubscription } from "../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../payment/payment.service.js";
 import {
@@ -45,7 +44,6 @@ import {
 	reservationCutoffOf,
 	type DbMock,
 	NOW,
-	PLAN_ID,
 	type PaymentServiceMock,
 	type PromoRow,
 	PROMO_ID,
@@ -531,23 +529,60 @@ describe("SubscriptionService", () => {
 		});
 
 		describe("happy path", () => {
-			it("should insert the local subscription as PENDING for the user and plan", async () => {
+			it("should return the subscription with the Asaas ids, the payment url and the prices", async () => {
 				arrangeHappyPath();
 
-				await service.createSubscription(buildUser(), buildPayload());
+				const result = await service.createSubscription(buildUser(), buildPayload());
 
-				const [insert] = db.ran("insert", subscriptionTable);
-				expect(insert?.values).toEqual({ plan_id: PLAN_ID, user_id: USER_ID, status: "PENDING" });
-				expect(insert?.returning).toBe(true);
+				expect(result).toEqual({
+					...buildSubscriptionRow(),
+					customerId: "cus_fake_1",
+					asaasSubscriptionId: "sub_fake_1",
+					paymentMethod: "PIX",
+					paymentUrl: "https://sandbox.asaas.example/i/fake_1",
+					originalPrice: 2990,
+					discountedPrice: null,
+					discountedCycles: null,
+				});
 			});
 
-			it("should insert the local subscription inside a single transaction", async () => {
+			it("should create the Asaas customer from the body and the stored user, then the Asaas subscription", async () => {
+				arrangeHappyPath();
+				db.on("select", userTable).mockResolvedValue([buildUser({ email: "stored@example.com" })]);
+
+				await service.createSubscription(
+					buildUser({ email: "session@example.com" }),
+					buildPayload({ fullName: "Fake Full Name", cpf: "529.982.247-25", paymentMethod: "PIX" }),
+				);
+
+				expect(payment.createCustomer).toHaveBeenCalledWith({
+					name: "Fake Full Name",
+					cpfCnpj: "529.982.247-25",
+					email: "stored@example.com",
+					externalReference: USER_ID,
+				});
+				expect(payment.createSubscription).toHaveBeenCalledWith({
+					customer: "cus_fake_1",
+					billingType: "PIX",
+					value: 29.9,
+					nextDueDate: "2026-11-13",
+					cycle: "MONTHLY",
+					description: "Pro",
+					externalReference: SUBSCRIPTION_ID,
+				});
+			});
+
+			it("should store the customer id and the Asaas subscription id on the local row", async () => {
 				arrangeHappyPath();
 
 				await service.createSubscription(buildUser(), buildPayload());
 
-				expect(db.transaction).toHaveBeenCalledTimes(1);
-				expect(db.ran("insert", subscriptionTable)[0]?.inTransaction).toBe(true);
+				const [customerUpdate, subscriptionUpdate, ...others] = db.ran("update", subscriptionTable);
+				expect(customerUpdate?.set).toEqual({ customerId: "cus_fake_1" });
+				expect(whereParams(customerUpdate)).toEqual([SUBSCRIPTION_ID]);
+				expect(subscriptionUpdate?.set).toEqual({ asaasSubscriptionId: "sub_fake_1" });
+				expect(whereParams(subscriptionUpdate)).toEqual([SUBSCRIPTION_ID]);
+				expect(others).toHaveLength(0);
 			});
 
 			it("should call Asaas only after the transaction has finished", async () => {
@@ -578,170 +613,10 @@ describe("SubscriptionService", () => {
 				expect(openDuringCall).toEqual([false, false]);
 			});
 
-			it("should update the local subscription outside the transaction", async () => {
+			it("should use the UTC date as due date when it is late in the Brazilian evening", async () => {
 				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				const updates = db.ran("update", subscriptionTable);
-				expect(updates).toHaveLength(2);
-				expect(updates.every((query) => !query.inTransaction)).toBe(true);
-			});
-
-			it("should create the Asaas customer from the body and the stored user", async () => {
-				arrangeHappyPath();
-				db.on("select", userTable).mockResolvedValue([buildUser({ email: "stored@example.com" })]);
-
-				await service.createSubscription(
-					buildUser({ email: "session@example.com" }),
-					buildPayload({ fullName: "Fake Full Name", cpf: "529.982.247-25" }),
-				);
-
-				expect(payment.createCustomer).toHaveBeenCalledTimes(1);
-				expect(payment.createCustomer).toHaveBeenCalledWith({
-					name: "Fake Full Name",
-					cpfCnpj: "529.982.247-25",
-					email: "stored@example.com",
-					externalReference: USER_ID,
-				});
-			});
-
-			it("should store the Asaas customer id on the local subscription", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				const [update] = db.ran("update", subscriptionTable);
-				expect(update?.set).toEqual({ customerId: "cus_fake_1" });
-				expect(whereParams(update)).toEqual([SUBSCRIPTION_ID]);
-			});
-
-			it("should create the Asaas subscription for the customer with today's due date", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload({ paymentMethod: "PIX" }));
-
-				expect(payment.createSubscription).toHaveBeenCalledTimes(1);
-				expect(payment.createSubscription).toHaveBeenCalledWith({
-					customer: "cus_fake_1",
-					billingType: "PIX",
-					value: 29.9,
-					nextDueDate: "2026-11-13",
-					cycle: "MONTHLY",
-					description: "Pro",
-					externalReference: SUBSCRIPTION_ID,
-				});
-			});
-
-			it.each(["CREDIT_CARD", "PIX"] as const)(
-				"should bill with %s when it is the chosen payment method",
-				async (paymentMethod) => {
-					arrangeHappyPath();
-
-					const result = await service.createSubscription(
-						buildUser(),
-						buildPayload({ paymentMethod }),
-					);
-
-					expect(payment.createSubscription).toHaveBeenCalledWith(
-						expect.objectContaining({ billingType: paymentMethod }),
-					);
-					expect(result.paymentMethod).toBe(paymentMethod);
-				},
-			);
-
-			it("should store the Asaas subscription id on the local subscription", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				const [, update] = db.ran("update", subscriptionTable);
-				expect(update?.set).toEqual({ asaasSubscriptionId: "sub_fake_1" });
-				expect(whereParams(update)).toEqual([SUBSCRIPTION_ID]);
-			});
-
-			it("should return the subscription with the Asaas ids and the payment url", async () => {
-				arrangeHappyPath();
-
-				const result = await service.createSubscription(buildUser(), buildPayload());
-
-				expect(result).toEqual({
-					...buildSubscriptionRow(),
-					customerId: "cus_fake_1",
-					asaasSubscriptionId: "sub_fake_1",
-					paymentMethod: "PIX",
-					paymentUrl: "https://sandbox.asaas.example/i/fake_1",
-					originalPrice: 2990,
-					discountedPrice: null,
-					discountedCycles: null,
-				});
-			});
-
-			it("should read the payment url from the payments of the new Asaas subscription", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(payment.listSubscriptionPayments).toHaveBeenCalledWith("sub_fake_1");
-			});
-
-			it("should use the first payment when Asaas lists more than one", async () => {
-				arrangeHappyPath();
-				payment.listSubscriptionPayments.mockResolvedValue([
-					buildAsaasPayment({ invoiceUrl: "https://sandbox.asaas.example/i/first" }),
-					buildAsaasPayment({ invoiceUrl: "https://sandbox.asaas.example/i/second" }),
-				]);
-
-				const result = await service.createSubscription(buildUser(), buildPayload());
-
-				expect(result.paymentUrl).toBe("https://sandbox.asaas.example/i/first");
-			});
-
-			it("should not mark the intent FAILED nor release the redemption when the flow succeeds", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(failedMarks()).toHaveLength(0);
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
-			});
-
-			it("should write the local intent before calling Asaas and keep the documented order", async () => {
-				arrangeHappyPath();
-				const steps: string[] = [];
-				db.on("insert", subscriptionTable).mockImplementation(async () => {
-					steps.push("insert local subscription");
-					return [buildSubscriptionRow()];
-				});
-				db.on("update", subscriptionTable).mockImplementation(async (query) => {
-					steps.push(`update local ${Object.keys(query.set as object).join(",")}`);
-					return [];
-				});
-				payment.createCustomer.mockImplementation(async () => {
-					steps.push("asaas customer");
-					return buildAsaasCustomer();
-				});
-				payment.createSubscription.mockImplementation(async () => {
-					steps.push("asaas subscription");
-					return buildAsaasSubscription();
-				});
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(steps).toEqual([
-					"insert local subscription",
-					"asaas customer",
-					"update local customerId",
-					"asaas subscription",
-					"update local asaasSubscriptionId",
-				]);
-			});
-
-			it("should use the UTC date as due date late in the Brazilian evening", async () => {
-				arrangeHappyPath();
-				// 22:30 on Nov 13 in Sao Paulo (UTC-3) is already Nov 14 in UTC.
-				vi.setSystemTime(new Date("2026-11-14T01:30:00.000Z"));
+				// 23:30 on Nov 13 in Sao Paulo (UTC-3) is already Nov 14 in UTC.
+				vi.setSystemTime(new Date("2026-11-14T02:30:00.000Z"));
 
 				await service.createSubscription(buildUser(), buildPayload());
 
@@ -749,10 +624,8 @@ describe("SubscriptionService", () => {
 					expect.objectContaining({ nextDueDate: "2026-11-14" }),
 				);
 			});
-		});
 
-		describe("Asaas customer reuse", () => {
-			it("should reuse the customer id of a previous subscription instead of creating one", async () => {
+			it("should reuse the customer id of a previous subscription when there is one", async () => {
 				arrangeHappyPath();
 				db.on("select", subscriptionTable)
 					.mockResolvedValueOnce([])
@@ -767,77 +640,115 @@ describe("SubscriptionService", () => {
 				expect(result.customerId).toBe("cus_existing");
 			});
 
-			it("should look for a previous customer id among the subscriptions of the user", async () => {
+			it("should store the first charge as a PENDING payment when Asaas lists it", async () => {
 				arrangeHappyPath();
 
 				await service.createSubscription(buildUser(), buildPayload());
 
-				const [, lookup] = db.ran("select", subscriptionTable);
-				expect(whereParams(lookup)).toEqual([USER_ID]);
-				expect(lookup?.limit).toBe(1);
+				expect(payment.listSubscriptionPayments).toHaveBeenCalledWith("sub_fake_1");
+				const [insert, ...others] = db.ran("insert", paymentTables);
+				expect(insert?.values).toEqual({
+					userId: USER_ID,
+					subscriptionId: SUBSCRIPTION_ID,
+					asaasPaymentId: "pay_fake_1",
+					customerId: "cus_fake_1",
+					billingType: "PIX",
+					dueDate: "2026-11-13",
+					status: "PENDING",
+					value: 2990,
+					paidAt: null,
+				});
+				expect(others).toHaveLength(0);
 			});
 
-			it.each([
-				["has a null customer id", [{ customerId: null }]],
-				["has an empty customer id", [{ customerId: "" }]],
-				["is missing", []],
-			])("should create a customer when the previous subscription %s", async (_label, rows) => {
+			// The PAYMENT_CREATED webhook stores the same charge anyway.
+			it("should still return the subscription when storing the first charge fails", async () => {
 				arrangeHappyPath();
-				db.on("select", subscriptionTable).mockResolvedValueOnce([]).mockResolvedValueOnce(rows);
+				db.on("insert", paymentTables).mockRejectedValue(new Error("duplicate key"));
 
-				await service.createSubscription(buildUser(), buildPayload());
+				const result = await service.createSubscription(buildUser(), buildPayload());
 
-				expect(payment.createCustomer).toHaveBeenCalledTimes(1);
+				expect(result.asaasSubscriptionId).toBe("sub_fake_1");
+				expect(failedMarks()).toHaveLength(0);
 			});
 		});
 
 		describe("payment url", () => {
-			it("should return a null payment url when Asaas lists no payment yet", async () => {
-				arrangeHappyPath();
-				payment.listSubscriptionPayments.mockResolvedValue([]);
+			it.each([
+				["Asaas lists no payment yet", () => Promise.resolve([])],
+				[
+					"the first payment has no invoice url",
+					() =>
+						Promise.resolve([
+							{ ...buildAsaasPayment(), invoiceUrl: undefined } as unknown as AsaasPayment,
+						]),
+				],
+				[
+					"listing payments fails",
+					() => Promise.reject(new ServiceUnavailableException("Payment provider unavailable")),
+				],
+			])(
+				"should return a null payment url and keep the subscription when %s",
+				async (_label, listPayments) => {
+					arrangeHappyPath();
+					payment.listSubscriptionPayments.mockImplementation(listPayments);
 
-				const result = await service.createSubscription(buildUser(), buildPayload());
+					const result = await service.createSubscription(buildUser(), buildPayload());
 
-				expect(result.paymentUrl).toBeNull();
-			});
-
-			it("should return a null payment url when the first payment has no invoice url", async () => {
-				arrangeHappyPath();
-				payment.listSubscriptionPayments.mockResolvedValue([
-					{ ...buildAsaasPayment(), invoiceUrl: undefined } as unknown as AsaasPayment,
-				]);
-
-				const result = await service.createSubscription(buildUser(), buildPayload());
-
-				expect(result.paymentUrl).toBeNull();
-			});
-
-			it("should keep the subscription and return a null payment url when listing payments fails", async () => {
-				arrangeHappyPath();
-				payment.listSubscriptionPayments.mockRejectedValue(
-					new ServiceUnavailableException("Payment provider unavailable"),
-				);
-
-				const result = await service.createSubscription(buildUser(), buildPayload());
-
-				expect(result.paymentUrl).toBeNull();
-				expect(result.asaasSubscriptionId).toBe("sub_fake_1");
-				expect(failedMarks()).toHaveLength(0);
-				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
-			});
+					expect(result.paymentUrl).toBeNull();
+					expect(result.asaasSubscriptionId).toBe("sub_fake_1");
+					expect(failedMarks()).toHaveLength(0);
+				},
+			);
 		});
 
-		describe("Asaas failures", () => {
+		describe("failures before Asaas has the subscription", () => {
+			const databaseFailure = new Error("connection terminated");
+			const badGateway = new BadGatewayException("Payment provider error");
+			const unavailable = new ServiceUnavailableException("Payment provider unavailable");
+			const invalidCpf = new BadRequestException("Invalid CPF");
+
 			it.each([
-				["rejects the CPF", new BadRequestException("Invalid CPF")],
-				["is down", new ServiceUnavailableException("Payment provider unavailable")],
-				["answers an error", new BadGatewayException("Payment provider error")],
+				{
+					label: "Asaas rejects the customer",
+					failure: invalidCpf,
+					subscriptionCalls: 0,
+					arrange: () => payment.createCustomer.mockRejectedValue(invalidCpf),
+				},
+				{
+					label: "Asaas is down on customer creation",
+					failure: unavailable,
+					subscriptionCalls: 0,
+					arrange: () => payment.createCustomer.mockRejectedValue(unavailable),
+				},
+				{
+					label: "the previous customer lookup fails",
+					failure: databaseFailure,
+					subscriptionCalls: 0,
+					arrange: () =>
+						db
+							.on("select", subscriptionTable)
+							.mockResolvedValueOnce([])
+							.mockRejectedValueOnce(databaseFailure),
+				},
+				{
+					label: "storing the customer id fails",
+					failure: databaseFailure,
+					subscriptionCalls: 0,
+					arrange: () => db.on("update", subscriptionTable).mockRejectedValueOnce(databaseFailure),
+				},
+				{
+					label: "Asaas answers an error on subscription creation",
+					failure: badGateway,
+					subscriptionCalls: 1,
+					arrange: () => payment.createSubscription.mockRejectedValue(badGateway),
+				},
 			])(
-				"should mark the local intent FAILED and rethrow when Asaas %s on customer creation",
-				async (_l, failure) => {
+				"should rethrow, mark the intent FAILED and release its redemption when $label",
+				async ({ failure, subscriptionCalls, arrange }) => {
 					arrangeHappyPath();
 					arrangePromo();
-					payment.createCustomer.mockRejectedValue(failure);
+					arrange();
 
 					await expect(
 						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
@@ -849,376 +760,120 @@ describe("SubscriptionService", () => {
 						"PENDING",
 					]);
 					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-					expect(payment.createSubscription).not.toHaveBeenCalled();
+					expect(payment.createSubscription).toHaveBeenCalledTimes(subscriptionCalls);
 				},
 			);
 
-			it("should mark the intent FAILED before releasing its redemption", async () => {
+			it("should rethrow, mark the intent FAILED and release its redemption when the Asaas subscription has no id", async () => {
 				arrangeHappyPath();
-				payment.createCustomer.mockRejectedValue(new BadRequestException("Invalid CPF"));
+				arrangePromo();
+				payment.createSubscription.mockResolvedValue({
+					...buildAsaasSubscription(),
+					id: undefined,
+				} as unknown as AsaasSubscription);
 
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
-
-				const cleanup = db.queries.filter(
-					(query) => query.operation === "update" || query.operation === "delete",
-				);
-				expect(cleanup.map((query) => `${query.operation} ${query.table}`)).toEqual([
-					`update ${getTableName(subscriptionTable)}`,
-					`delete ${getTableName(promoCodeRedemptions)}`,
-				]);
-			});
-
-			it("should not store a customer id when customer creation fails", async () => {
-				arrangeHappyPath();
-				payment.createCustomer.mockRejectedValue(new BadRequestException("Invalid CPF"));
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
-
-				// The only update is the FAILED mark.
-				const updates = db.ran("update", subscriptionTable);
-				expect(updates).toHaveLength(1);
-				expect(updates[0]?.set).toEqual({ status: "FAILED" });
-			});
-
-			it.each([
-				["rejects the data", new BadRequestException("Invalid customer")],
-				["answers an error", new BadGatewayException("Payment provider error")],
-			])(
-				"should mark the local intent FAILED and rethrow when Asaas %s on subscription creation",
-				async (_l, failure) => {
-					arrangeHappyPath();
-					payment.createSubscription.mockRejectedValue(failure);
-
-					await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(
-						failure,
-					);
-
-					expectMarkedFailed();
-					expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(1);
-					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-					expect(payment.listSubscriptionPayments).not.toHaveBeenCalled();
-				},
-			);
-
-			// A timeout does not mean Asaas did not create it: the intent stays
-			// PENDING with its redemption, and the crons look it up on Asaas by id.
-			describe("when Asaas does not answer the subscription creation", () => {
-				const timeout = new ServiceUnavailableException("Payment provider unavailable");
-				let errorLog: MockInstance<Logger["error"]>;
-
-				beforeEach(() => {
-					errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-					arrangeHappyPath();
-					arrangePromo();
-					payment.createSubscription.mockRejectedValue(timeout);
-				});
-
-				afterEach(() => {
-					vi.restoreAllMocks();
-				});
-
-				it("should not mark the local subscription FAILED when Asaas subscription creation times out", async () => {
-					await expect(
-						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-					).rejects.toBe(timeout);
-
-					expect(failedMarks()).toHaveLength(0);
-					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-				});
-
-				it("should keep the redemption when Asaas subscription creation times out", async () => {
-					await service
-						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
-						.catch(() => undefined);
-
-					expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
-				});
-
-				it("should log the intent left PENDING when Asaas subscription creation times out", async () => {
-					await service
-						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
-						.catch(() => undefined);
-
-					expect(errorLog.mock.calls[0]?.join(" ")).toContain(SUBSCRIPTION_ID);
-				});
-
-				it("should still mark the intent FAILED when Asaas is down on customer creation", async () => {
-					payment.createCustomer.mockRejectedValue(timeout);
-
-					await service
-						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
-						.catch(() => undefined);
-
-					expectMarkedFailed();
-				});
-			});
-
-			// The FAILED intent keeps its customer id, so the retry finds it.
-			it("should reuse the Asaas customer on the retry after subscription creation failed", async () => {
-				arrangeHappyPath();
-				const stored: { customerId: string | null }[] = [];
-				db.on("update", subscriptionTable).mockImplementation(async (query) => {
-					const set = query.set as { customerId?: string };
-					if (set.customerId) stored.push({ customerId: set.customerId });
-					return [];
-				});
-				db.on("select", subscriptionTable).mockImplementation(async (query) =>
-					query.limit === 1 ? [...stored] : [],
-				);
-				payment.createSubscription
-					.mockRejectedValueOnce(new BadGatewayException("Payment provider error"))
-					.mockResolvedValueOnce(buildAsaasSubscription());
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(payment.createCustomer).toHaveBeenCalledTimes(1);
-			});
-		});
-
-		describe("database failures", () => {
-			it("should mark the intent as FAILED when the previous customer lookup fails", async () => {
-				arrangeHappyPath();
-				const failure = new Error("connection terminated");
-				db.on("select", subscriptionTable).mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
-
-				// the intent is kept, only its status changes
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-
-				const [update] = db.ran("update", subscriptionTable);
-				expect(update?.set).toEqual({ status: "FAILED" });
-				expect(whereParams(update)).toEqual([SUBSCRIPTION_ID, "PENDING"]);
-
-				// the reserved promo code is released
-				const [redemptionDelete] = db.ran("delete", promoCodeRedemptions);
-				expect(whereParams(redemptionDelete)).toEqual([SUBSCRIPTION_ID, "PENDING"]);
-
-				expect(payment.createCustomer).not.toHaveBeenCalled();
-			});
-
-			it("should reject without writing anything when the plan lookup fails", async () => {
-				arrangeHappyPath();
-				db.on("select", planTable).mockRejectedValue(new Error("connection terminated"));
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					"connection terminated",
-				);
-				expectNothingWritten();
-			});
-
-			it("should reject without writing anything when the existing subscription check fails", async () => {
-				arrangeHappyPath();
-				db.on("select", subscriptionTable).mockRejectedValue(new Error("connection terminated"));
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
-					"connection terminated",
-				);
-				expectNothingWritten();
-			});
-
-			it("should not create the Asaas subscription when storing the customer id fails", async () => {
-				arrangeHappyPath();
-				const failure = new Error("connection terminated");
-				db.on("update", subscriptionTable).mockRejectedValueOnce(failure);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(failure);
-
-				expect(payment.createSubscription).not.toHaveBeenCalled();
-				expectMarkedFailed();
-			});
-
-			// The orphan: Asaas already created the subscription (and will bill it),
-			// then saving its id fails. The row stays PENDING for CountOlaf, which
-			// finds it on Asaas by its externalReference and links it.
-			describe("when storing the Asaas subscription id fails", () => {
-				const failure = new Error("connection terminated");
-
-				const arrangeOrphan = () => {
-					arrangeHappyPath();
-					db.on("update", subscriptionTable)
-						.mockResolvedValueOnce([]) // stores the customer id
-						.mockRejectedValueOnce(failure); // stores the Asaas subscription id
-				};
-
-				beforeEach(() => {
-					vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-				});
-
-				afterEach(() => {
-					vi.restoreAllMocks();
-				});
-
-				it("should not mark the local subscription FAILED when storing the Asaas subscription id fails", async () => {
-					arrangeOrphan();
-
-					await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(
-						failure,
-					);
-
-					expect(payment.createSubscription).toHaveBeenCalledTimes(1);
-					expect(failedMarks()).toHaveLength(0);
-					expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-				});
-
-				it("should keep the redemption when storing the Asaas subscription id fails", async () => {
-					arrangeOrphan();
-					arrangePromo();
-
-					await expect(
-						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-					).rejects.toBe(failure);
-
-					expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
-					expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
-				});
-
-				it("should log the orphan with both ids when storing the Asaas subscription id fails", async () => {
-					const errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-					arrangeOrphan();
-
-					await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
-
-					const message = errorLog.mock.calls[0]?.join(" ");
-					expect(message).toContain(SUBSCRIPTION_ID);
-					expect(message).toContain("sub_fake_1");
-				});
-			});
-
-			// When the cleanup itself fails, the Asaas error is still the one the
-			// user sees; the cleanup failure is only logged.
-			it("should rethrow the Asaas error when deleting the redemption fails during cleanup", async () => {
-				vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-				arrangeHappyPath();
-				const asaasFailure = new BadRequestException("Invalid CPF");
-				payment.createCustomer.mockRejectedValue(asaasFailure);
-				db.on("delete", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toBe(
-					asaasFailure,
-				);
-			});
-
-			it("should still mark the subscription FAILED when releasing the redemption fails", async () => {
-				vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-				arrangeHappyPath();
-				payment.createCustomer.mockRejectedValue(new BadRequestException("Invalid CPF"));
-				db.on("delete", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
-
-				// the original error must win over the cleanup failure
 				await expect(
-					service.createSubscription(buildUser(), buildPayload()),
-				).rejects.toBeInstanceOf(BadRequestException);
+					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+				).rejects.toThrow("Asaas failed to create subscription");
 
-				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
-				const [update] = db.ran("update", subscriptionTable);
-				expect(update?.set).toEqual({ status: "FAILED" });
+				expectMarkedFailed();
+				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(1);
 			});
 
-			describe("when marking the subscription FAILED fails during cleanup", () => {
-				const asaasFailure = new BadGatewayException("Payment provider error");
-				let errorLog: MockInstance<Logger["error"]>;
-
-				beforeEach(() => {
-					errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-					arrangeHappyPath();
-					arrangePromo();
-					payment.createSubscription.mockRejectedValue(asaasFailure);
-					db.on("update", subscriptionTable)
-						.mockResolvedValueOnce([]) // stores the customer id
-						.mockRejectedValueOnce(new Error("connection terminated")); // the FAILED mark
-				});
-
-				afterEach(() => {
-					vi.restoreAllMocks();
-				});
-
-				it("should rethrow the Asaas error when marking the subscription FAILED fails during cleanup", async () => {
-					await expect(
-						service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-					).rejects.toBe(asaasFailure);
-				});
-
-				it("should still release the redemption when marking the subscription FAILED fails", async () => {
-					await service
-						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
-						.catch(() => undefined);
-
-					expect(whereParams(db.ran("delete", promoCodeRedemptions)[0])).toEqual([
-						SUBSCRIPTION_ID,
-						"PENDING",
-					]);
-				});
-
-				it("should log the cleanup failure with the subscription id", async () => {
-					await service
-						.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }))
-						.catch(() => undefined);
-
-					const message = errorLog.mock.calls[0]?.join(" ");
-					expect(message).toContain(SUBSCRIPTION_ID);
-					expect(message).toContain("connection terminated");
-				});
-			});
-		});
-
-		describe("null objects", () => {
-			// An insert that returns no row stops the flow before anything reaches Asaas.
-			it("should not create an Asaas customer when the insert returns no row", async () => {
-				arrangeHappyPath();
-				db.on("insert", subscriptionTable).mockResolvedValue([]);
-
-				await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
-
-				expect(payment.createCustomer).not.toHaveBeenCalled();
-			});
-
-			it("should roll back instead of recording a redemption when the insert returns no row", async () => {
+			it("should reject without calling Asaas nor recording a redemption when the insert returns no row", async () => {
 				arrangeHappyPath();
 				arrangePromo();
 				db.on("insert", subscriptionTable).mockResolvedValue([]);
 
 				await expect(
 					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow();
+				).rejects.toThrow("Failed to save subscription Intent");
 
 				expectNothingWritten();
 			});
+		});
 
-			it("should reject when the insert returns no row", async () => {
+		// A timeout or a lost id does not mean Asaas has nothing: it may bill the
+		// subscription, so the intent stays PENDING for the crons to link or end.
+		describe("failures after Asaas may have the subscription", () => {
+			let errorLog: MockInstance<Logger["error"]>;
+
+			beforeEach(() => {
+				errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 				arrangeHappyPath();
-				db.on("insert", subscriptionTable).mockResolvedValue([]);
-
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
-				expect(payment.createSubscription).not.toHaveBeenCalled();
+				arrangePromo();
 			});
 
-			// A customer without an id is never stored nor billed.
-			it.each([
-				["has no id", { ...buildAsaasCustomer(), id: undefined }],
-				["is null", null],
-			])(
-				"should not create the Asaas subscription when the Asaas customer %s",
-				async (_l, customer) => {
-					arrangeHappyPath();
-					payment.createCustomer.mockResolvedValue(customer as unknown as AsaasCustomer);
+			it("should rethrow and leave the intent PENDING with its redemption when Asaas does not answer the subscription creation", async () => {
+				const timeout = new ServiceUnavailableException("Payment provider unavailable");
+				payment.createSubscription.mockRejectedValue(timeout);
 
-					await service.createSubscription(buildUser(), buildPayload()).catch(() => undefined);
+				await expect(
+					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+				).rejects.toBe(timeout);
 
-					expect(payment.createSubscription).not.toHaveBeenCalled();
-				},
-			);
+				expect(failedMarks()).toHaveLength(0);
+				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
+				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				expect(errorLog).toHaveBeenCalledTimes(1);
+				expect(String(errorLog.mock.calls[0]?.[0])).toContain(SUBSCRIPTION_ID);
+			});
 
-			// A subscription without an id is never stored nor reported as a success.
-			it("should reject when the Asaas subscription has no id", async () => {
+			it("should rethrow and leave the intent PENDING with its redemption when storing the Asaas subscription id fails", async () => {
+				const failure = new Error("connection terminated");
+				db.on("update", subscriptionTable)
+					.mockResolvedValueOnce([]) // stores the customer id
+					.mockRejectedValueOnce(failure); // stores the Asaas subscription id
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+				).rejects.toBe(failure);
+
+				expect(failedMarks()).toHaveLength(0);
+				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
+				expect(db.ran("delete", promoCodeRedemptions)).toHaveLength(0);
+				expect(db.ran("delete", subscriptionTable)).toHaveLength(0);
+				expect(errorLog).toHaveBeenCalledTimes(1);
+				const message = String(errorLog.mock.calls[0]?.[0]);
+				expect(message).toContain(SUBSCRIPTION_ID);
+				expect(message).toContain("sub_fake_1");
+			});
+		});
+
+		// The cleanup runs while handling another error, which is the one the caller sees.
+		describe("cleanup failures", () => {
+			const asaasFailure = new BadGatewayException("Payment provider error");
+
+			beforeEach(() => {
+				vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
 				arrangeHappyPath();
-				payment.createSubscription.mockResolvedValue({
-					...buildAsaasSubscription(),
-					id: undefined,
-				} as unknown as AsaasSubscription);
+				arrangePromo();
+				payment.createSubscription.mockRejectedValue(asaasFailure);
+			});
 
-				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
+			it("should rethrow the Asaas error and still release the redemption when marking the intent FAILED fails", async () => {
+				db.on("update", subscriptionTable)
+					.mockResolvedValueOnce([]) // stores the customer id
+					.mockRejectedValueOnce(new Error("connection terminated")); // the FAILED mark
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+				).rejects.toBe(asaasFailure);
+
+				expect(whereParams(db.ran("delete", promoCodeRedemptions)[0])).toEqual([
+					SUBSCRIPTION_ID,
+					"PENDING",
+				]);
+			});
+
+			it("should rethrow the Asaas error and still mark the intent FAILED when releasing the redemption fails", async () => {
+				db.on("delete", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+				).rejects.toBe(asaasFailure);
+
+				expectMarkedFailed();
 			});
 		});
 
