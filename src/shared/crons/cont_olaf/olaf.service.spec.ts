@@ -162,6 +162,7 @@ describe("CountOlafService", () => {
 	});
 
 	afterEach(() => {
+		vi.useRealTimers();
 		vi.clearAllMocks();
 		vi.restoreAllMocks();
 	});
@@ -212,7 +213,6 @@ describe("CountOlafService", () => {
 			await service.run();
 
 			expect(lifecycle.deactivate).toHaveBeenCalledTimes(1);
-			vi.useRealTimers();
 		});
 
 		describe("without an Asaas subscription id", () => {

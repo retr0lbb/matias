@@ -1,4 +1,4 @@
-import { ConflictException } from "@nestjs/common";
+import { ConflictException, HttpException } from "@nestjs/common";
 import { getDrizzleToken } from "@nestjs/drizzle";
 import { Test, TestingModule } from "@nestjs/testing";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -19,6 +19,9 @@ const buildUser = (overrides: Partial<User> = {}): User => ({
 	cycleAnchorAt: new Date("2026-01-01T00:00:00.000Z"),
 	...overrides,
 });
+
+const isClientError = (error: unknown): boolean =>
+	error instanceof HttpException && error.getStatus() >= 400 && error.getStatus() < 500;
 
 interface DbMock {
 	select: Mock;
@@ -184,7 +187,7 @@ describe("AuthService", () => {
 		// Only safe invariants are asserted: the specific error classes differ per case, which is a
 		// reported user-enumeration bug, so they are intentionally not pinned here.
 		it("should reject without comparing the password when no account matches the email", async () => {
-			await expect(service.logInAccount(payload)).rejects.toThrow();
+			await expect(service.logInAccount(payload)).rejects.toSatisfy(isClientError);
 			expect(credentials.comparePassword).not.toHaveBeenCalled();
 		});
 
@@ -196,7 +199,7 @@ describe("AuthService", () => {
 			async (_label, passwordHash) => {
 				db.where.mockResolvedValue([buildUser({ passwordHash })]);
 
-				await expect(service.logInAccount(payload)).rejects.toThrow();
+				await expect(service.logInAccount(payload)).rejects.toSatisfy(isClientError);
 				expect(credentials.comparePassword).not.toHaveBeenCalled();
 			},
 		);
@@ -205,7 +208,7 @@ describe("AuthService", () => {
 			db.where.mockResolvedValue([buildUser({ passwordHash: "stored-hash" })]);
 			credentials.comparePassword.mockResolvedValue(false);
 
-			await expect(service.logInAccount(payload)).rejects.toThrow();
+			await expect(service.logInAccount(payload)).rejects.toSatisfy(isClientError);
 			expect(credentials.comparePassword).toHaveBeenCalledWith("plain-password", "stored-hash");
 		});
 

@@ -310,17 +310,23 @@ describe("ClassroomToolsService", () => {
 			});
 		});
 
-		it.each([
-			["courseId is missing", {}],
-			["courseId is blank", { courseId: "  " }],
-			["courseId is not a string", { courseId: 12 }],
-			["courseId is too long", { courseId: "x".repeat(65) }],
-		])("should answer INVALID_ARGS without calling Google when %s", async (_label, args) => {
-			const result = await runtime().execute("classroom_list_students", args);
+		describe.each([
+			["classroom_get_course", "getCourse"],
+			["classroom_list_coursework", "listCourseWork"],
+			["classroom_list_students", "listStudentNames"],
+		] as const)("%s", (tool, method) => {
+			it.each([
+				["courseId is missing", {}],
+				["courseId is blank", { courseId: "  " }],
+				["courseId is not a string", { courseId: 12 }],
+				["courseId is too long", { courseId: "x".repeat(65) }],
+			])("should answer INVALID_ARGS without calling Google when %s", async (_label, args) => {
+				const result = await runtime().execute(tool, args);
 
-			expect(result).toMatchObject({ error: "INVALID_ARGS" });
-			expect(result.detail).toContain("courseId");
-			expect(classroom.listStudentNames).not.toHaveBeenCalled();
+				expect(result).toMatchObject({ error: "INVALID_ARGS" });
+				expect(result.detail).toContain("courseId");
+				expect(classroom[method]).not.toHaveBeenCalled();
+			});
 		});
 	});
 

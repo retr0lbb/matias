@@ -108,6 +108,14 @@ describe('headerSchema', () => {
       expect(result.extra).toEqual(extra);
     });
 
+    it('should accept extra entries when the label has 40 characters and the value has 100', () => {
+      const extra = [{ label: 'a'.repeat(40), value: 'b'.repeat(100) }];
+
+      const result = headerSchema.safeParse({ extra });
+
+      expect(result.success).toBe(true);
+    });
+
     it.each([
       [
         'more than the maximum number of entries',

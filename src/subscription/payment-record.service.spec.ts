@@ -259,6 +259,7 @@ describe("PaymentRecordService", () => {
 				["a billing type we do not store", { billingType: "DEBIT_CARD" }],
 				["no value", { value: null }],
 				["a value that is not a number", { value: Number.NaN }],
+				["an infinite value", { value: Number.POSITIVE_INFINITY }],
 			])("should write nothing when the charge has %s", async (_label, overrides) => {
 				const result = await service.recordFromWebhook("PAYMENT_RECEIVED", buildCharge(overrides));
 

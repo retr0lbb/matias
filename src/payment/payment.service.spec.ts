@@ -297,9 +297,12 @@ describe("PaymentService", () => {
 			);
 		});
 
-		it("should never write the api key to the logs when a request fails", async () => {
+		it.each([
+			["Asaas answers 401", () => fetchMock.mockResolvedValue(jsonResponse(asaasError(), 401))],
+			["the network fails", () => fetchMock.mockRejectedValue(new TypeError("fetch failed"))],
+		])("should never write the api key to the logs when %s", async (_label, arrange) => {
 			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 401));
+			arrange();
 
 			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow();
 
