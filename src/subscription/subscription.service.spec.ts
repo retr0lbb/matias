@@ -245,21 +245,37 @@ describe("SubscriptionService", () => {
 				expect(whereParams(db.ran("select", promoCodesTable)[0])).toEqual(["FAKE10"]);
 			});
 
-			it.each<[string, Partial<PromoRow> | undefined]>([
-				["does not exist", undefined],
-				["has isValid false", { isValid: false }],
-				["has no discount type", { discountType: null }],
-				["has a discount value of 0", { discountValue: 0 }],
-				["starts one millisecond from now", { startsAt: new Date(NOW.getTime() + 1) }],
-				["ended one millisecond ago", { endsAt: new Date(NOW.getTime() - 1) }],
-				["leaves the price below the minimum charge", { discountType: "FIXED", discountValue: 2491 }],
+			it.each<[string, Partial<PromoRow> | undefined, string]>([
+				["does not exist", undefined, "Invalid promotional code"],
+				["has isValid false", { isValid: false }, "Discount code is invalid"],
+				["has no discount type", { discountType: null }, "Discount code is invalid"],
+				["has a discount value of 0", { discountValue: 0 }, "Discount code is invalid"],
+				[
+					"starts one millisecond from now",
+					{ startsAt: new Date(NOW.getTime() + 1) },
+					"Discount code is not active yet",
+				],
+				[
+					"ended one millisecond ago",
+					{ endsAt: new Date(NOW.getTime() - 1) },
+					"Discount code is expired",
+				],
+				[
+					"leaves the price below the minimum charge",
+					{ discountType: "FIXED", discountValue: 2491 },
+					"Discount code cannot be applied to this plan",
+				],
 			])(
 				"should throw BadRequestException without writing anything when the code %s",
-				async (_label, overrides) => {
+				async (_label, overrides, message) => {
 					arrangeHappyPath();
 					if (overrides) arrangePromo(overrides);
+					else db.on("select", promoCodesTable).mockResolvedValue([]);
 
-					await expect(subscribeWith("FAKE10")).rejects.toThrow(BadRequestException);
+					const act = subscribeWith("FAKE10");
+
+					await expect(act).rejects.toThrow(BadRequestException);
+					await expect(act).rejects.toThrow(message);
 					expectNothingWritten();
 				},
 			);
@@ -278,21 +294,33 @@ describe("SubscriptionService", () => {
 				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
 			});
 
-			it.each<[string, Partial<PromoRow>, number, boolean]>([
-				["global count is one below the limit", { maxRedemptionsGlobal: 5 }, 4, true],
-				["global count reaches the limit", { maxRedemptionsGlobal: 5 }, 5, false],
-				["user count is one below the limit", { maxRedemptionsUser: 2 }, 1, true],
-				["user count reaches the limit", { maxRedemptionsUser: 2 }, 2, false],
-			])("should handle the code when the %s", async (_label, overrides, redeemed, accepted) => {
+			it.each<[string, Partial<PromoRow>, number, string | null]>([
+				["global count is one below the limit", { maxRedemptionsGlobal: 5 }, 4, null],
+				[
+					"global count reaches the limit",
+					{ maxRedemptionsGlobal: 5 },
+					5,
+					"Maximum global request for this code",
+				],
+				["user count is one below the limit", { maxRedemptionsUser: 2 }, 1, null],
+				[
+					"user count reaches the limit",
+					{ maxRedemptionsUser: 2 },
+					2,
+					"This account already registered a coupon",
+				],
+			])("should handle the code when the %s", async (_label, overrides, redeemed, message) => {
 				arrangeHappyPath();
 				arrangePromo(overrides);
 				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: redeemed }]);
 
-				if (accepted) {
+				if (message === null) {
 					await expect(subscribeWith("FAKE10")).resolves.toBeDefined();
 					expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
 				} else {
-					await expect(subscribeWith("FAKE10")).rejects.toThrow(BadRequestException);
+					const act = subscribeWith("FAKE10");
+					await expect(act).rejects.toThrow(BadRequestException);
+					await expect(act).rejects.toThrow(message);
 					expectNothingWritten();
 				}
 			});
