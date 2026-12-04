@@ -14,8 +14,7 @@ import type { SubscriptionLifecycleService } from "../shared/services/subscripti
 import type { SubscribeDTO } from "./dto/create-subscription.dto.js";
 import { matchSubscription } from "./subscription-match.js";
 
-// Shared scaffolding for subscription.service.spec.ts (excluded from the build).
-
+const JAN_1 = new Date("2026-01-01T00:00:00.000Z");
 export const NOW = new Date("2026-11-13T12:00:00.000Z");
 export const USER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 export const PLAN_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -28,7 +27,6 @@ export type SubscriptionRow = typeof subscriptionTable.$inferSelect;
 
 type Operation = "select" | "insert" | "update" | "delete";
 
-/** One query the service awaited, in execution order. */
 export interface QueryRecord {
 	operation: Operation;
 	table: string;
@@ -38,7 +36,6 @@ export interface QueryRecord {
 	limit?: number;
 	returning: boolean;
 	inTransaction: boolean;
-	/** Set on queries that ran inside `db.transaction`; one id per transaction. */
 	transactionId?: number;
 	lock?: string;
 }
@@ -47,11 +44,10 @@ type QueryHandler = Mock<(query: QueryRecord) => Promise<unknown[]>>;
 
 export const dialect = new PgDialect();
 
-/** Values bound in the WHERE clause of a recorded query. */
 export const whereParams = (query: QueryRecord | undefined): unknown[] =>
 	query?.where ? dialect.sqlToQuery(query.where).params : [];
 
-/** Epoch ms of the timestamp bound in a WHERE clause (the reservation cutoff), or -Infinity. */
+// Epoch ms of the timestamp bound in a WHERE (the reservation cutoff), or -Infinity.
 export const reservationCutoffOf = (query: QueryRecord | undefined): number => {
 	const param = whereParams(query).find(
 		(value) =>
@@ -62,18 +58,10 @@ export const reservationCutoffOf = (query: QueryRecord | undefined): number => {
 		: new Date(param as Date | string).getTime();
 };
 
-/** Awaitable query builder returned by the fake client. */
-export interface Chain extends PromiseLike<unknown[]> {
-	from(source: Table): Chain;
-	values(values: unknown): Chain;
-	set(values: unknown): Chain;
-	where(condition: SQL | undefined): Chain;
-	limit(limit: number): Chain;
-	returning(): Chain;
-	for(strength: "update" | "share" | "no key update" | "key share"): Chain;
-}
+type ChainMethod = "from" | "values" | "set" | "where" | "limit" | "returning" | "for";
+type Chain = PromiseLike<unknown[]> & Record<ChainMethod, (...args: never[]) => Chain>;
 
-export interface Client {
+interface Client {
 	select: Mock<(fields?: unknown) => Chain>;
 	insert: Mock<(table: Table) => Chain>;
 	update: Mock<(table: Table) => Chain>;
@@ -82,14 +70,9 @@ export interface Client {
 }
 
 /**
- * Fake Drizzle client. Every chain (`select().from().where()`, `insert()...`)
- * runs only when awaited, is recorded in `queries`, and resolves with whatever
- * the handler registered through `on(operation, table)` returns (`[]` when no
- * handler was configured).
- *
- * `transaction` emulates a rollback: when the callback throws, the writes it
- * made are removed from `queries`, so "nothing was written" assertions hold for
- * rolled back work too. Selects are kept.
+ * Fake Drizzle client: chains run when awaited, are recorded in `queries` and
+ * resolve with what `on(operation, table)` returns (`[]` by default).
+ * A throwing `transaction` drops its writes from `queries` (rollback).
  */
 export const createDbMock = () => {
 	const queries: QueryRecord[] = [];
@@ -120,35 +103,27 @@ export const createDbMock = () => {
 			transactionId,
 		};
 
+		const record =
+			<Key extends "values" | "set" | "where" | "limit" | "lock">(key: Key) =>
+			(value: QueryRecord[Key]) => {
+				query[key] = value;
+				return chain;
+			};
+
 		const chain: Chain = {
 			from(source: Table) {
 				query.table = getTableName(source);
 				return chain;
 			},
-			values(values: unknown) {
-				query.values = values;
-				return chain;
-			},
-			set(values: unknown) {
-				query.set = values;
-				return chain;
-			},
-			where(condition: SQL | undefined) {
-				query.where = condition;
-				return chain;
-			},
-			limit(limit: number) {
-				query.limit = limit;
-				return chain;
-			},
+			values: record("values"),
+			set: record("set"),
+			where: record("where"),
+			limit: record("limit"),
 			returning() {
 				query.returning = true;
 				return chain;
 			},
-			for(strength: "update" | "share" | "no key update" | "key share") {
-				query.lock = strength;
-				return chain;
-			},
+			for: record("lock"),
 			// biome-ignore lint/suspicious/noThenProperty: Drizzle builders are thenables
 			// oxlint-disable-next-line unicorn/no-thenable -- Drizzle builders are thenables
 			then<Fulfilled = unknown[], Rejected = never>(
@@ -174,7 +149,6 @@ export const createDbMock = () => {
 			try {
 				return await callback(clientFor(id));
 			} catch (error) {
-				// Emula o rollback: escritas feitas dentro da transação não aconteceram.
 				const rolledBack = queries.filter(
 					(query) => query.transactionId === id && query.operation !== "select",
 				);
@@ -189,14 +163,11 @@ export const createDbMock = () => {
 	return {
 		...clientFor(),
 		queries,
-		/** Handler that decides what `operation` on `table` resolves with. */
 		on: (operation: Operation, table: Table) => handlerFor(operation, getTableName(table)),
-		/** Recorded queries of one kind, in execution order. */
 		ran: (operation: Operation, table: Table) =>
 			queries.filter(
 				(query) => query.operation === operation && query.table === getTableName(table),
 			),
-		/** Runs `listener` whenever a transaction commits or rolls back. */
 		onTransactionEnd: (listener: (transactionId: number) => void) => {
 			transactionEndListeners.push(listener);
 		},
@@ -205,24 +176,22 @@ export const createDbMock = () => {
 
 export type DbMock = ReturnType<typeof createDbMock>;
 
-export const createPaymentServiceMock = () => ({
-	createCustomer: vi.fn() as unknown as MockedFunction<PaymentService["createCustomer"]>,
-	createSubscription: vi.fn() as unknown as MockedFunction<PaymentService["createSubscription"]>,
-	listSubscriptionPayments: vi.fn() as unknown as MockedFunction<
-		PaymentService["listSubscriptionPayments"]
-	>,
-	updateSubscription: vi.fn() as unknown as MockedFunction<PaymentService["updateSubscription"]>,
-});
+const mockFn = <Fn extends (...args: never[]) => unknown>() =>
+	vi.fn() as unknown as MockedFunction<Fn>;
 
+export const createPaymentServiceMock = () => ({
+	createCustomer: mockFn<PaymentService["createCustomer"]>(),
+	createSubscription: mockFn<PaymentService["createSubscription"]>(),
+	listSubscriptionPayments: mockFn<PaymentService["listSubscriptionPayments"]>(),
+	updateSubscription: mockFn<PaymentService["updateSubscription"]>(),
+});
 export type PaymentServiceMock = ReturnType<typeof createPaymentServiceMock>;
 
 export const createBeliargeMock = () => ({
-	cleanPreviousSub: vi.fn() as unknown as MockedFunction<MrBeliargeService["cleanPreviousSub"]>,
+	cleanPreviousSub: mockFn<MrBeliargeService["cleanPreviousSub"]>(),
 });
-
 export type BeliargeMock = ReturnType<typeof createBeliargeMock>;
 
-/** Only matchSubscription is used here; it answers like the real (pure) one. */
 export const createLifecycleMock = () => ({
 	matchSubscription: vi.fn(matchSubscription) as unknown as MockedFunction<
 		SubscriptionLifecycleService["matchSubscription"]
@@ -237,8 +206,8 @@ export const buildUser = (overrides: Partial<User> = {}): User => ({
 	passwordHash: "hashed-password",
 	loginProvider: "LOCAL",
 	googleSubject: null,
-	createdAt: new Date("2026-01-01T00:00:00.000Z"),
-	cycleAnchorAt: new Date("2026-01-01T00:00:00.000Z"),
+	createdAt: JAN_1,
+	cycleAnchorAt: JAN_1,
 	...overrides,
 });
 
@@ -252,8 +221,8 @@ export const buildPlan = (overrides: Partial<PlanRow> = {}): PlanRow => ({
 	billing_interval: "MONTHLY",
 	is_active: true,
 	limits: null,
-	createdAt: new Date("2026-01-01T00:00:00.000Z"),
-	updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+	createdAt: JAN_1,
+	updatedAt: JAN_1,
 	...overrides,
 });
 
@@ -266,10 +235,10 @@ export const buildPromo = (overrides: Partial<PromoRow> = {}): PromoRow => ({
 	discountValue: 10,
 	maxRedemptionsGlobal: null,
 	maxRedemptionsUser: null,
-	startsAt: new Date("2026-01-01T00:00:00.000Z"),
+	startsAt: JAN_1,
 	endsAt: new Date("2027-01-01T00:00:00.000Z"),
 	isValid: true,
-	createdAt: new Date("2026-01-01T00:00:00.000Z"),
+	createdAt: JAN_1,
 	...overrides,
 });
 
@@ -339,12 +308,17 @@ export const buildAsaasPayment = (overrides: Partial<AsaasPayment> = {}): AsaasP
 	...overrides,
 });
 
-/**
- * Makes the fake subscriptions table remember its rows and enforce the
- * `one_live_subscription_per_user` unique index the way Postgres does.
- */
 const LIVE_STATUSES: SubscriptionRow["status"][] = ["PENDING", "ACTIVE", "EXPIRED"];
 
+const insertedIn = (db: DbMock, transactionId: number, table: Table) =>
+	db.queries.some(
+		(query) =>
+			query.transactionId === transactionId &&
+			query.operation === "insert" &&
+			query.table === getTableName(table),
+	);
+
+// Stateful subscriptions table enforcing `one_live_subscription_per_user` like Postgres.
 export const arrangeStatefulSubscriptions = (db: DbMock) => {
 	const rows: SubscriptionRow[] = [];
 	const insertedBy = new Map<string, number>();
@@ -361,7 +335,6 @@ export const arrangeStatefulSubscriptions = (db: DbMock) => {
 			(row) => row.user_id === values.user_id && LIVE_STATUSES.includes(row.status),
 		);
 		if (live) {
-			// Shape of the error Drizzle throws for a pg unique violation.
 			throw new Error("Failed query: insert into subscriptions", {
 				cause: Object.assign(new Error("duplicate key value"), {
 					code: "23505",
@@ -388,30 +361,17 @@ export const arrangeStatefulSubscriptions = (db: DbMock) => {
 		if (index !== -1) rows.splice(index, 1);
 		return [];
 	});
-	// A rolled back transaction takes its inserted subscription with it.
 	db.onTransactionEnd((transactionId) => {
-		const committed = db.queries.some(
-			(query) =>
-				query.transactionId === transactionId &&
-				query.operation === "insert" &&
-				query.table === getTableName(subscriptionTable),
-		);
+		const committed = insertedIn(db, transactionId, subscriptionTable);
 		const index = rows.findIndex((row) => insertedBy.get(row.id) === transactionId);
 		if (!committed && index !== -1) rows.splice(index, 1);
 	});
 	return rows;
 };
 
-/**
- * Makes the fake promo tables behave like Postgres: `select ... for
- * update` on the code waits until the transaction holding the row ends,
- * and a redemption only counts once its transaction commits. Like the
- * real count, a PENDING reservation only counts when it was made after
- * the cutoff bound in the query (the reservation window).
- */
+// Promo tables like Postgres: `for update` waits for the row holder, redemptions count on commit.
 export const arrangeLockedPromo = (db: DbMock, overrides: Partial<PromoRow> = {}) => {
 	const state = { redeemed: 0 };
-	// When each committed (PENDING) reservation was made.
 	const reservedAt: number[] = [];
 	const pendingByTransaction = new Map<number, number>();
 	const releaseByTransaction = new Map<number, () => void>();
@@ -451,12 +411,7 @@ export const arrangeLockedPromo = (db: DbMock, overrides: Partial<PromoRow> = {}
 		return [];
 	});
 	db.onTransactionEnd((transactionId) => {
-		const committed = db.queries.some(
-			(query) =>
-				query.transactionId === transactionId &&
-				query.operation === "insert" &&
-				query.table === getTableName(promoCodeRedemptions),
-		);
+		const committed = insertedIn(db, transactionId, promoCodeRedemptions);
 		if (committed) {
 			const reserved = pendingByTransaction.get(transactionId) ?? 0;
 			state.redeemed += reserved;
