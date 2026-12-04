@@ -133,6 +133,7 @@ Tests are a **safety net**, not a line-by-line mirror of the class. Before writi
 - Real boundaries **once** (limit−1 and limit), using `it.each`.
 - Return value shape and values (`toEqual` / `toMatchObject`), including fields that must be **absent** (e.g. password hash never returned).
 - Data sent to external services (payloads, amounts, identifiers), since that is the contract with the outside world.
+- Values written to the DB (e.g. an inserted status) and WHERE clauses that scope by owner or decide what counts against a limit, when the fake does not enforce them.
 - Guards, pipes, interceptors and filters: test their own logic in isolation (e.g. call `canActivate` with a mocked `ExecutionContext`).
 - Controllers (only when explicitly in scope): test that they delegate to the service and return/propagate its result. Do **not** test HTTP behavior, routing or serialization.
 
@@ -146,7 +147,6 @@ Async: use `await expect(...).rejects.toThrow(...)`. Never leave a promise unawa
 - DI wiring, decorator metadata, module imports, or "should be defined".
 - Logs, unless they are the only signal of an orphaned resource.
 - Per-field duplicated boundaries (test the boundary once, not for each field).
-
 
 ## 8. Assertions
 
@@ -189,8 +189,9 @@ When a spec's scaffolding (mock factories, builders, fixtures) exceeds ~100 line
 7. Check coverage for that file: `npx vitest run path/to/file.spec.ts --coverage` (scope the report to the file under test if needed via `--coverage.include`). Compare against the coverage baseline measured before your change; any lost branch must be listed and either covered or justified. There is no numeric threshold.
 8. Fix failures. If a test reveals what looks like a **bug in the source**, do not change the source silently: report it and either leave the test failing with a clear note or ask how to proceed.
 9. If a pre-existing spec fails for reasons unrelated to the requested work, **report it** and ask before fixing it.
-10. Run the full unit suite (`npm test`) to confirm nothing else broke, and `npm run lint`.
-11. Summarize: which file was tested, how many tests were added, which edge cases were covered, and anything that could not be covered and why.
+10. Run the full unit suite (`npm test`) to confirm nothing else broke, `npm run lint` and `npx tsc --noEmit`.
+11. Mutation check: for each money/ownership/limit rule, temporarily break it in the source and confirm a test fails; revert.
+12. Summarize: which file was tested, how many tests were added, which edge cases were covered, and anything that could not be covered and why.
 
 ## 12. Definition of done
 

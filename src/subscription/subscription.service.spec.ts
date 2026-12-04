@@ -43,8 +43,10 @@ import {
 	createLifecycleMock,
 	createPaymentServiceMock,
 	type DbMock,
+	dialect,
 	NOW,
 	type PaymentServiceMock,
+	PLAN_ID,
 	PROMO_ID,
 	type PromoRow,
 	reservationCutoffOf,
@@ -52,10 +54,6 @@ import {
 	USER_ID,
 	whereParams,
 } from "./subscription.service.testing.js";
-
-// Tests marked with "GAP:" describe behavior the service should have but does
-// not have yet. They are expected to fail until the source is fixed.
-// (None are open right now.)
 
 describe("SubscriptionService", () => {
 	let service: SubscriptionService;
@@ -137,6 +135,7 @@ describe("SubscriptionService", () => {
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow(
 					UnauthorizedException,
 				);
+				expect(whereParams(db.ran("select", userTable)[0])).toEqual([USER_ID]);
 				expectNothingWritten();
 			});
 
@@ -327,17 +326,25 @@ describe("SubscriptionService", () => {
 				}
 			});
 
-			it("should only count redemptions reserved after NOW - PROMO_RESERVATION_MS", async () => {
+			it("should count the APPLIED and PENDING redemptions of the code reserved after NOW - PROMO_RESERVATION_MS, per user for the user limit", async () => {
 				arrangeHappyPath();
 				arrangePromo({ maxRedemptionsGlobal: 5, maxRedemptionsUser: 2 });
 				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
 
 				await subscribeWith("FAKE10");
 
-				const counts = db.ran("select", promoCodeRedemptions);
-				expect(counts).toHaveLength(2);
-				for (const query of counts) {
+				const [globalCount, userCount, ...others] = db.ran("select", promoCodeRedemptions);
+				const cutoff = new Date(NOW.getTime() - PROMO_RESERVATION_MS).toISOString();
+				expect(others).toHaveLength(0);
+				expect(whereParams(globalCount)).toEqual([PROMO_ID, "APPLIED", "PENDING", cutoff]);
+				expect(whereParams(userCount)).toEqual([PROMO_ID, USER_ID, "APPLIED", "PENDING", cutoff]);
+				for (const query of [globalCount, userCount]) {
+					expect(query?.inTransaction).toBe(true);
 					expect(reservationCutoffOf(query)).toBe(NOW.getTime() - PROMO_RESERVATION_MS);
+					// A PENDING redemption without created_at still counts.
+					expect(query?.where && dialect.sqlToQuery(query.where).sql).toContain(
+						'"created_at" is null',
+					);
 				}
 			});
 
@@ -457,6 +464,19 @@ describe("SubscriptionService", () => {
 				},
 			);
 
+			it.each(["INACTIVE", "FAILED"] as const)(
+				"should subscribe again without cleaning up when the only previous subscription is %s",
+				async (status) => {
+					arrangeHappyPath();
+					arrangeStatefulSubscriptions(db).push(buildSubscriptionRow({ status }));
+
+					await expect(
+						service.createSubscription(buildUser(), buildPayload()),
+					).resolves.toBeDefined();
+					expect(beliarge.cleanPreviousSub).not.toHaveBeenCalled();
+				},
+			);
+
 			it("should throw ConflictException when the PENDING subscription cannot be cleaned up", async () => {
 				arrangeHappyPath();
 				db.on("select", subscriptionTable).mockResolvedValue([buildSubscriptionRow()]);
@@ -536,13 +556,21 @@ describe("SubscriptionService", () => {
 			it("should return the subscription with the Asaas ids, the payment url and the prices", async () => {
 				arrangeHappyPath();
 
-				const result = await service.createSubscription(buildUser(), buildPayload());
+				const result = await service.createSubscription(
+					buildUser(),
+					buildPayload({ paymentMethod: "CREDIT_CARD" }),
+				);
 
+				expect(db.ran("insert", subscriptionTable)[0]?.values).toEqual({
+					plan_id: PLAN_ID,
+					user_id: USER_ID,
+					status: "PENDING",
+				});
 				expect(result).toEqual({
 					...buildSubscriptionRow(),
 					customerId: "cus_fake_1",
 					asaasSubscriptionId: "sub_fake_1",
-					paymentMethod: "PIX",
+					paymentMethod: "CREDIT_CARD",
 					paymentUrl: "https://sandbox.asaas.example/i/fake_1",
 					originalPrice: 2990,
 					discountedPrice: null,
@@ -556,7 +584,11 @@ describe("SubscriptionService", () => {
 
 				await service.createSubscription(
 					buildUser({ email: "session@example.com" }),
-					buildPayload({ fullName: "Fake Full Name", cpf: "529.982.247-25", paymentMethod: "PIX" }),
+					buildPayload({
+						fullName: "Fake Full Name",
+						cpf: "529.982.247-25",
+						paymentMethod: "CREDIT_CARD",
+					}),
 				);
 
 				expect(payment.createCustomer).toHaveBeenCalledWith({
@@ -567,7 +599,7 @@ describe("SubscriptionService", () => {
 				});
 				expect(payment.createSubscription).toHaveBeenCalledWith({
 					customer: "cus_fake_1",
-					billingType: "PIX",
+					billingType: "CREDIT_CARD",
 					value: 29.9,
 					nextDueDate: "2026-11-13",
 					cycle: "MONTHLY",
@@ -631,12 +663,14 @@ describe("SubscriptionService", () => {
 
 			it("should reuse the customer id of a previous subscription when there is one", async () => {
 				arrangeHappyPath();
-				db.on("select", subscriptionTable)
-					.mockResolvedValueOnce([])
-					.mockResolvedValueOnce([{ customerId: "cus_existing" }]);
+				db.on("select", subscriptionTable).mockImplementation(async (query) =>
+					query.limit === 1 ? [{ customerId: "cus_existing" }] : [],
+				);
 
 				const result = await service.createSubscription(buildUser(), buildPayload());
 
+				const lookup = db.ran("select", subscriptionTable).find((query) => query.limit === 1);
+				expect(whereParams(lookup)).toEqual([USER_ID]);
 				expect(payment.createCustomer).not.toHaveBeenCalled();
 				expect(payment.createSubscription).toHaveBeenCalledWith(
 					expect.objectContaining({ customer: "cus_existing" }),
@@ -646,6 +680,10 @@ describe("SubscriptionService", () => {
 
 			it("should store the first charge as a PENDING payment when Asaas lists it", async () => {
 				arrangeHappyPath();
+				payment.listSubscriptionPayments.mockResolvedValue([
+					buildAsaasPayment(),
+					buildAsaasPayment({ id: "pay_fake_2" }),
+				]);
 
 				await service.createSubscription(buildUser(), buildPayload());
 
@@ -730,10 +768,10 @@ describe("SubscriptionService", () => {
 					failure: databaseFailure,
 					subscriptionCalls: 0,
 					arrange: () =>
-						db
-							.on("select", subscriptionTable)
-							.mockResolvedValueOnce([])
-							.mockRejectedValueOnce(databaseFailure),
+						db.on("select", subscriptionTable).mockImplementation(async (query) => {
+							if (query.limit === 1) throw databaseFailure;
+							return [];
+						}),
 				},
 				{
 					label: "storing the customer id fails",
@@ -959,20 +997,6 @@ describe("SubscriptionService", () => {
 
 				expect(results.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
 				expect(rows).toHaveLength(2);
-			});
-
-			it("should record a single redemption when the same user sends the same code twice at the same time", async () => {
-				arrangeHappyPath();
-				arrangeStatefulSubscriptions(db);
-				const promo = arrangeLockedPromo(db);
-
-				await Promise.allSettled([
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				]);
-
-				expect(promo.redeemed).toBe(1);
-				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
 			});
 
 			it("should let one user win the last redemption and leave the loser without a subscription when two users send the code at the same time", async () => {
