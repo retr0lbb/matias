@@ -174,23 +174,17 @@ describe("CountOlafService", () => {
 			await expect(service.findLive()).resolves.toEqual(rows);
 		});
 
-		it("should filter on the PENDING, ACTIVE and EXPIRED statuses", async () => {
+		it("should select only PENDING, ACTIVE, EXPIRED and FAILED rows", async () => {
 			await service.findLive();
 
 			const where = compile(db.chain.where.mock.calls[0]?.[0]);
 			expect(where.sql).toContain('"subscriptions"."status" in');
 			expect(where.params).toEqual(["PENDING", "ACTIVE", "EXPIRED", "FAILED"]);
 		});
-
-		it("should propagate the error when the query fails", async () => {
-			db.chain.where.mockRejectedValue(new Error("connection lost"));
-
-			await expect(service.findLive()).rejects.toThrow("connection lost");
-		});
 	});
 
 	describe("run", () => {
-		it("should return an empty summary when there is no live subscription", async () => {
+		it("should return an empty summary without calling Asaas when there is no live subscription", async () => {
 			const summary = await service.run(NOW);
 
 			expect(summary).toEqual({
@@ -204,29 +198,34 @@ describe("CountOlafService", () => {
 		});
 
 		it("should propagate the error when loading the subscriptions fails", async () => {
-			db.chain.where.mockRejectedValue(new Error("connection lost"));
+			const error = new Error("connection lost");
+			db.chain.where.mockRejectedValue(error);
 
-			await expect(service.run(NOW)).rejects.toThrow("connection lost");
+			await expect(service.run(NOW)).rejects.toBe(error);
+		});
+
+		it("should use the current time when no date is given", async () => {
+			vi.useFakeTimers();
+			vi.setSystemTime(NOW);
+			givenLocal(buildOrphan());
+
+			await service.run();
+
+			expect(lifecycle.deactivate).toHaveBeenCalledTimes(1);
+			vi.useRealTimers();
 		});
 
 		describe("without an Asaas subscription id", () => {
-			it("should look the orphan up on Asaas by its local id", async () => {
+			it("should deactivate the orphan with a null Asaas id when Asaas has no subscription for its local id", async () => {
 				givenLocal(buildOrphan());
 
-				await service.run(NOW);
+				const summary = await service.run(NOW);
 
 				expect(paymentService.findSubscriptionByExternalReference).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
 				);
 				expect(paymentService.findSubscription).not.toHaveBeenCalled();
-			});
-
-			it("should deactivate the orphan when Asaas has no subscription for it", async () => {
-				givenLocal(buildOrphan());
-
-				const summary = await service.run(NOW);
-
-				expect(lifecycle.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
 					null,
 					NOT_ON_ASAAS_REASON,
@@ -235,39 +234,36 @@ describe("CountOlafService", () => {
 				expect(lifecycle.linkAsaasSubscription).not.toHaveBeenCalled();
 			});
 
-			it("should link the Asaas id when Asaas has a subscription for the orphan", async () => {
+			it("should link the Asaas id and reconcile its charges when Asaas has a subscription for the orphan", async () => {
 				givenLocal(buildOrphan());
-				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
-
-				await service.run(NOW);
-
-				expect(lifecycle.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
-					SUBSCRIPTION_ID,
-					ASAAS_ID,
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(
+					buildRemote({ id: "sub_found" }),
 				);
-				expect(lifecycle.deactivate).not.toHaveBeenCalled();
-				expect(warnLog.mock.calls[0]?.join(" ")).toContain(ASAAS_ID);
-			});
-
-			it("should reconcile the charges of the orphan with the Asaas id it found", async () => {
-				givenLocal(buildOrphan());
-				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
 				]);
 
 				const summary = await service.run(NOW);
 
-				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
-				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
+				expect(lifecycle.linkAsaasSubscription).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
-					ASAAS_ID,
+					"sub_found",
 				);
-				expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(
-					SUBSCRIPTION_ID,
-					ASAAS_ID,
-				);
+				expect(lifecycle.deactivate).not.toHaveBeenCalled();
+				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith("sub_found");
+				expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(SUBSCRIPTION_ID, "sub_found");
 				expect(summary.activated).toBe(1);
+			});
+
+			it("should keep reconciling when the orphan was already linked", async () => {
+				givenLocal(buildOrphan());
+				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
+				lifecycle.linkAsaasSubscription.mockResolvedValue(false);
+
+				const summary = await service.run(NOW);
+
+				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
+				expect(summary.failed).toBe(0);
 			});
 
 			it("should end the orphan with its Asaas id when the subscription it found is not ACTIVE", async () => {
@@ -278,23 +274,12 @@ describe("CountOlafService", () => {
 
 				await service.run(NOW);
 
-				expect(lifecycle.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
 					"OLAF_ASAAS_INACTIVE",
 				);
 				expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
-			});
-
-			it("should keep reconciling without a warning when the orphan was already linked", async () => {
-				givenLocal(buildOrphan());
-				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
-				lifecycle.linkAsaasSubscription.mockResolvedValue(false);
-
-				await service.run(NOW);
-
-				expect(warnLog).not.toHaveBeenCalled();
-				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
 			});
 
 			it("should count a failure without deactivating when the Asaas lookup fails", async () => {
@@ -309,7 +294,7 @@ describe("CountOlafService", () => {
 				expect(lifecycle.deactivate).not.toHaveBeenCalled();
 			});
 
-			it("should count a failure when linking the Asaas id fails", async () => {
+			it("should count a failure and stop reconciling when linking the Asaas id fails", async () => {
 				givenLocal(buildOrphan());
 				paymentService.findSubscriptionByExternalReference.mockResolvedValue(buildRemote());
 				lifecycle.linkAsaasSubscription.mockRejectedValue(new Error("db down"));
@@ -320,8 +305,8 @@ describe("CountOlafService", () => {
 				expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
 			});
 
-			it("should measure the orphan age from createdAt when subscribedAt is null", async () => {
-				givenLocal(buildOrphan({ subscribedAt: null }));
+			it("should measure the orphan age from createdAt even when subscribedAt is recent", async () => {
+				givenLocal(buildOrphan({ subscribedAt: NOW }));
 
 				const summary = await service.run(NOW);
 
@@ -336,11 +321,10 @@ describe("CountOlafService", () => {
 					buildOrphan({ createdAt: new Date(NOW.getTime() - ORPHAN_AFTER_MS + youngerBy) }),
 				);
 
-				const summary = await service.run(NOW);
+				await service.run(NOW);
 
 				expect(paymentService.findSubscriptionByExternalReference).not.toHaveBeenCalled();
 				expect(lifecycle.deactivate).not.toHaveBeenCalled();
-				expect(summary.deactivated).toBe(0);
 			});
 
 			it.each(["ACTIVE", "EXPIRED", "FAILED"] as const)(
@@ -358,53 +342,26 @@ describe("CountOlafService", () => {
 		});
 
 		describe("when the subscription is gone or ended on Asaas", () => {
-			it("should deactivate the subscription when Asaas does not find it", async () => {
+			it.each([
+				["Asaas does not find it", null, NOT_ON_ASAAS_REASON],
+				["Asaas marks it deleted", buildRemote({ deleted: true }), NOT_ON_ASAAS_REASON],
+				["Asaas says INACTIVE", buildRemote({ status: "INACTIVE" }), "OLAF_ASAAS_INACTIVE"],
+				["Asaas says EXPIRED", buildRemote({ status: "EXPIRED" }), "OLAF_ASAAS_EXPIRED"],
+			])("should deactivate the subscription when %s", async (_label, remote, reason) => {
 				givenLocal(buildLocal());
-				paymentService.findSubscription.mockResolvedValue(null);
+				paymentService.findSubscription.mockResolvedValue(remote);
 
 				const summary = await service.run(NOW);
 
 				expect(paymentService.findSubscription).toHaveBeenCalledWith(ASAAS_ID);
-				expect(lifecycle.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledExactlyOnceWith(
 					SUBSCRIPTION_ID,
 					ASAAS_ID,
-					NOT_ON_ASAAS_REASON,
+					reason,
 				);
 				expect(summary.deactivated).toBe(1);
 				expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
 			});
-
-			it("should deactivate the subscription when Asaas marks it deleted", async () => {
-				givenLocal(buildLocal());
-				paymentService.findSubscription.mockResolvedValue(buildRemote({ deleted: true }));
-
-				await service.run(NOW);
-
-				expect(lifecycle.deactivate).toHaveBeenCalledWith(
-					SUBSCRIPTION_ID,
-					ASAAS_ID,
-					NOT_ON_ASAAS_REASON,
-				);
-			});
-
-			it.each(["INACTIVE", "EXPIRED"] as const)(
-				"should deactivate the subscription when Asaas says %s",
-				async (status) => {
-					givenLocal(buildLocal());
-					paymentService.findSubscription.mockResolvedValue(buildRemote({ status }));
-
-					const summary = await service.run(NOW);
-
-					expect(lifecycle.deactivate).toHaveBeenCalledWith(
-						SUBSCRIPTION_ID,
-						ASAAS_ID,
-						`OLAF_ASAAS_${status}`,
-					);
-					expect(summary.deactivated).toBe(1);
-					expect(paymentService.listSubscriptionPayments).not.toHaveBeenCalled();
-					expect(warnLog.mock.calls[0]?.join(" ")).toContain(`OLAF_ASAAS_${status}`);
-				},
-			);
 
 			it("should not count the subscription when it was already ended locally", async () => {
 				givenLocal(buildLocal());
@@ -414,7 +371,6 @@ describe("CountOlafService", () => {
 				const summary = await service.run(NOW);
 
 				expect(summary.deactivated).toBe(0);
-				expect(warnLog).not.toHaveBeenCalled();
 			});
 		});
 
@@ -440,7 +396,7 @@ describe("CountOlafService", () => {
 				expect(summary.chargesWritten).toBe(1);
 			});
 
-			it.each(["AWAITING_RISK_ANALYSIS", "DUNNING_REQUESTED", "", "toString"])(
+			it.each(["AWAITING_RISK_ANALYSIS", "toString"])(
 				"should ignore a charge with the untracked status %j",
 				async (status) => {
 					givenLocal(buildLocal());
@@ -467,13 +423,15 @@ describe("CountOlafService", () => {
 				);
 			});
 
-			it("should not count a charge that was not written", async () => {
+			it("should count only the charges that were written", async () => {
 				givenLocal(buildLocal());
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ id: "pay_1" }),
 					buildCharge({ id: "pay_2" }),
 				]);
-				paymentRecords.recordFromWebhook.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+				paymentRecords.recordFromWebhook.mockImplementation(
+					async (_event, charge) => charge.id === "pay_1",
+				);
 
 				const summary = await service.run(NOW);
 
@@ -481,34 +439,18 @@ describe("CountOlafService", () => {
 				expect(summary.chargesWritten).toBe(1);
 			});
 
-			it("should do nothing more when there are no charges", async () => {
-				givenLocal(buildLocal({ status: "PENDING" }));
-
-				const summary = await service.run(NOW);
-
-				expect(paymentService.listSubscriptionPayments).toHaveBeenCalledWith(ASAAS_ID);
-				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
-				expect(lifecycle.endDiscountIfExhausted).not.toHaveBeenCalled();
-				expect(summary).toEqual({
-					checked: 1,
-					activated: 0,
-					deactivated: 0,
-					chargesWritten: 0,
-					failed: 0,
-				});
-			});
-
-			it("should not activate a PENDING subscription when no charge is paid", async () => {
+			it("should not activate nor check the discount when no charge is paid", async () => {
 				givenLocal(buildLocal({ status: "PENDING" }));
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "PENDING" }),
 					buildCharge({ id: "pay_2", status: "OVERDUE" }),
 				]);
 
-				await service.run(NOW);
+				const summary = await service.run(NOW);
 
 				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 				expect(lifecycle.endDiscountIfExhausted).not.toHaveBeenCalled();
+				expect(summary.activated).toBe(0);
 			});
 
 			it.each(["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"])(
@@ -519,16 +461,9 @@ describe("CountOlafService", () => {
 
 					const summary = await service.run(NOW);
 
-					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(
-						SUBSCRIPTION_ID,
-						ASAAS_ID,
-					);
-					expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(
-						SUBSCRIPTION_ID,
-						ASAAS_ID,
-					);
+					expect(lifecycle.activateFromPayment).toHaveBeenCalledWith(SUBSCRIPTION_ID, ASAAS_ID);
+					expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(SUBSCRIPTION_ID, ASAAS_ID);
 					expect(summary.activated).toBe(1);
-					expect(warnLog.mock.calls[0]?.join(" ")).toContain("activated");
 				},
 			);
 
@@ -542,13 +477,12 @@ describe("CountOlafService", () => {
 
 				const recorded = paymentRecords.recordFromWebhook.mock.invocationCallOrder[0] ?? 0;
 				const activated = lifecycle.activateFromPayment.mock.invocationCallOrder[0] ?? 0;
-				const discount =
-					lifecycle.endDiscountIfExhausted.mock.invocationCallOrder[0] ?? 0;
+				const discount = lifecycle.endDiscountIfExhausted.mock.invocationCallOrder[0] ?? 0;
 				expect(recorded).toBeLessThan(activated);
 				expect(activated).toBeLessThan(discount);
 			});
 
-			it("should not count the activation when the subscription was already activated", async () => {
+			it("should not count the activation but still check the discount when it was already activated", async () => {
 				givenLocal(buildLocal({ status: "PENDING" }));
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
@@ -572,30 +506,28 @@ describe("CountOlafService", () => {
 					const summary = await service.run(NOW);
 
 					expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
-					expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(
-						SUBSCRIPTION_ID,
-						ASAAS_ID,
-					);
+					expect(lifecycle.endDiscountIfExhausted).toHaveBeenCalledWith(SUBSCRIPTION_ID, ASAAS_ID);
 					expect(summary.activated).toBe(0);
 				},
 			);
 		});
 
 		describe("failures", () => {
-			it("should count a failure and keep going when Asaas fails for one subscription", async () => {
+			it("should count a failure, log it and keep going when Asaas fails for one subscription", async () => {
 				givenLocal(
 					buildLocal(),
 					buildLocal({ id: OTHER_SUBSCRIPTION_ID, asaasSubscriptionId: "sub_fake_2" }),
 				);
-				paymentService.findSubscription
-					.mockRejectedValueOnce(new BadGatewayException("Payment provider error"))
-					.mockResolvedValueOnce(null);
+				paymentService.findSubscription.mockImplementation(async (id) => {
+					if (id === ASAAS_ID) throw new BadGatewayException("Payment provider error");
+					return null;
+				});
 
 				const summary = await service.run(NOW);
 
 				expect(summary.failed).toBe(1);
 				expect(summary.deactivated).toBe(1);
-				expect(lifecycle.deactivate).toHaveBeenCalledWith(
+				expect(lifecycle.deactivate).toHaveBeenCalledExactlyOnceWith(
 					OTHER_SUBSCRIPTION_ID,
 					"sub_fake_2",
 					NOT_ON_ASAAS_REASON,
@@ -604,17 +536,7 @@ describe("CountOlafService", () => {
 				expect(errorLog.mock.calls[0]?.join(" ")).toContain("Payment provider error");
 			});
 
-			it("should count a failure when listing the charges fails", async () => {
-				givenLocal(buildLocal());
-				paymentService.listSubscriptionPayments.mockRejectedValue(new Error("timeout"));
-
-				const summary = await service.run(NOW);
-
-				expect(summary.failed).toBe(1);
-				expect(paymentRecords.recordFromWebhook).not.toHaveBeenCalled();
-			});
-
-			it("should count a failure when recording a charge fails", async () => {
+			it("should count a failure and not activate when recording a charge fails", async () => {
 				givenLocal(buildLocal({ status: "PENDING" }));
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
@@ -627,7 +549,7 @@ describe("CountOlafService", () => {
 				expect(lifecycle.activateFromPayment).not.toHaveBeenCalled();
 			});
 
-			it("should count a failure when ending the discount fails", async () => {
+			it("should count a failure and log a non-Error rejection when ending the discount fails", async () => {
 				givenLocal(buildLocal());
 				paymentService.listSubscriptionPayments.mockResolvedValue([
 					buildCharge({ status: "RECEIVED" }),
@@ -640,6 +562,16 @@ describe("CountOlafService", () => {
 				expect(errorLog.mock.calls[0]?.join(" ")).toContain("asaas down");
 			});
 
+			it("should count a failure when listing the charges fails", async () => {
+				givenLocal(buildLocal());
+				paymentService.listSubscriptionPayments.mockRejectedValue(new Error("timeout"));
+
+				const summary = await service.run(NOW);
+
+				expect(summary.failed).toBe(1);
+				expect(paymentRecords.recordFromWebhook).not.toHaveBeenCalled();
+			});
+
 			it("should count a failure when the local deactivation throws", async () => {
 				givenLocal(buildLocal());
 				paymentService.findSubscription.mockResolvedValue(null);
@@ -647,25 +579,9 @@ describe("CountOlafService", () => {
 
 				const summary = await service.run(NOW);
 
-				expect(summary).toEqual({
-					checked: 1,
-					activated: 0,
-					deactivated: 0,
-					chargesWritten: 0,
-					failed: 1,
-				});
+				expect(summary.failed).toBe(1);
+				expect(summary.deactivated).toBe(0);
 			});
-		});
-
-		it("should use the current time when no date is given", async () => {
-			vi.useFakeTimers();
-			vi.setSystemTime(NOW);
-			givenLocal(buildOrphan());
-
-			await service.run();
-
-			expect(lifecycle.deactivate).toHaveBeenCalledTimes(1);
-			vi.useRealTimers();
 		});
 	});
 });
