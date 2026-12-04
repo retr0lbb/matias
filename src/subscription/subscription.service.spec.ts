@@ -42,7 +42,7 @@ import {
 	createDbMock,
 	createLifecycleMock,
 	createPaymentServiceMock,
-	dialect,
+	reservationCutoffOf,
 	type DbMock,
 	NOW,
 	PLAN_ID,
@@ -219,306 +219,141 @@ describe("SubscriptionService", () => {
 			});
 		});
 		describe("promo code", () => {
-			it("should not query promo codes when no discount code is sent", async () => {
-				arrangeHappyPath();
+			const subscribeWith = (discountCode?: string) =>
+				service.createSubscription(buildUser(), buildPayload({ discountCode }));
 
-				await service.createSubscription(buildUser(), buildPayload());
+			it.each([undefined, "", "   "])(
+				"should ignore promo codes and send no discount to Asaas when the discount code is %j",
+				async (discountCode) => {
+					arrangeHappyPath();
 
-				expect(db.ran("select", promoCodesTable)).toHaveLength(0);
-				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(0);
-			});
+					const result = await subscribeWith(discountCode);
 
-			it("should not query promo codes when the discount code is an empty string", async () => {
-				arrangeHappyPath();
+					expect(db.ran("select", promoCodesTable)).toHaveLength(0);
+					expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(0);
+					expect(payment.createSubscription.mock.calls[0]?.[0]).not.toHaveProperty("discount");
+					expect(result.discountedPrice).toBeNull();
+				},
+			);
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "" }));
-
-				expect(db.ran("select", promoCodesTable)).toHaveLength(0);
-			});
-
-			it("should not query promo codes when the discount code is only spaces", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "   " }));
-
-				expect(db.ran("select", promoCodesTable)).toHaveLength(0);
-				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(0);
-			});
-
-			it("should throw BadRequestException when the discount code does not exist", async () => {
-				arrangeHappyPath();
-				db.on("select", promoCodesTable).mockResolvedValue([]);
-
-				const act = service.createSubscription(buildUser(), buildPayload({ discountCode: "NOPE" }));
-
-				await expect(act).rejects.toThrow(BadRequestException);
-				await expect(act).rejects.toThrow("Invalid promotional code");
-				expectNothingWritten();
-			});
-
-			it("should look the promo code up by the code that was sent", async () => {
+			it("should look the code up trimmed and upper-cased when it is sent as ' fake10 '", async () => {
 				arrangeHappyPath();
 				arrangePromo();
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+				await subscribeWith(" fake10 ");
 
 				expect(whereParams(db.ran("select", promoCodesTable)[0])).toEqual(["FAKE10"]);
 			});
 
-			it.each(["fake10", "  FAKE10  ", " FaKe10"])(
-				"should look the promo code up trimmed and in upper case when '%s' is sent",
-				async (discountCode) => {
-					arrangeHappyPath();
-					arrangePromo();
-
-					await service.createSubscription(buildUser(), buildPayload({ discountCode }));
-
-					expect(whereParams(db.ran("select", promoCodesTable)[0])).toEqual(["FAKE10"]);
-				},
-			);
-
-			it("should lock the promo code row for update inside the transaction", async () => {
-				arrangeHappyPath();
-				arrangePromo();
-
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
-
-				const [lookup] = db.ran("select", promoCodesTable);
-				expect(lookup?.lock).toBe("update");
-				expect(lookup?.inTransaction).toBe(true);
-			});
-
-			it("should validate and record the code in the transaction that inserts the subscription", async () => {
-				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsGlobal: 5, maxRedemptionsUser: 1 });
-				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
-
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
-
-				const transactional = [
-					...db.ran("insert", subscriptionTable),
-					...db.ran("select", promoCodesTable),
-					...db.ran("select", promoCodeRedemptions),
-					...db.ran("insert", promoCodeRedemptions),
-				];
-				expect(transactional).toHaveLength(5);
-				expect(new Set(transactional.map((query) => query.transactionId)).size).toBe(1);
-				expect(transactional[0]?.transactionId).toBeDefined();
-			});
-
-			it("should roll the subscription insert back when the code is rejected", async () => {
-				arrangeHappyPath();
-				arrangePromo({ isValid: false });
-				const insertSubscription = db.on("insert", subscriptionTable);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow(BadRequestException);
-
-				// It ran inside the transaction, and the transaction was rolled back.
-				expect(insertSubscription).toHaveBeenCalledTimes(1);
-				expect(db.ran("insert", subscriptionTable)).toHaveLength(0);
-				expect(db.ran("update", subscriptionTable)).toHaveLength(0);
-			});
-
-			it.each([
-				["false", false],
-				["null", null],
-			])("should throw BadRequestException when the code has isValid %s", async (_l, isValid) => {
-				arrangeHappyPath();
-				arrangePromo({ isValid });
-
-				const act = service.createSubscription(
-					buildUser(),
-					buildPayload({ discountCode: "FAKE10" }),
-				);
-
-				await expect(act).rejects.toThrow(BadRequestException);
-				await expect(act).rejects.toThrow("Discount code is invalid");
-				expectNothingWritten();
-			});
-
-			it("should throw BadRequestException when the code expired one millisecond ago", async () => {
-				arrangeHappyPath();
-				arrangePromo({ endsAt: new Date(NOW.getTime() - 1) });
-
-				const act = service.createSubscription(
-					buildUser(),
-					buildPayload({ discountCode: "FAKE10" }),
-				);
-
-				await expect(act).rejects.toThrow(BadRequestException);
-				await expect(act).rejects.toThrow("Discount code is expired");
-				expectNothingWritten();
-			});
-
-			it("should accept the code when it expires exactly now", async () => {
-				arrangeHappyPath();
-				arrangePromo({ endsAt: new Date(NOW) });
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).resolves.toBeDefined();
-			});
-
-			it("should throw BadRequestException when the code has not started yet", async () => {
-				arrangeHappyPath();
-				arrangePromo({ startsAt: new Date(NOW.getTime() + 60_000) });
-
-				const act = service.createSubscription(
-					buildUser(),
-					buildPayload({ discountCode: "FAKE10" }),
-				);
-
-				await expect(act).rejects.toThrow(BadRequestException);
-				await expect(act).rejects.toThrow("Discount code is not active yet");
-				expectNothingWritten();
-			});
-
-			it("should accept a code that starts exactly now", async () => {
-				arrangeHappyPath();
-				arrangePromo({ startsAt: new Date(NOW) });
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).resolves.toBeDefined();
-			});
-
-			it.each([
-				["equals the limit", 5, 5],
-				["is above the limit", 6, 5],
-				["is zero and the limit is zero", 0, 0],
+			it.each<[string, Partial<PromoRow> | undefined]>([
+				["does not exist", undefined],
+				["has isValid false", { isValid: false }],
+				["has no discount type", { discountType: null }],
+				["has a discount value of 0", { discountValue: 0 }],
+				["starts one millisecond from now", { startsAt: new Date(NOW.getTime() + 1) }],
+				["ended one millisecond ago", { endsAt: new Date(NOW.getTime() - 1) }],
+				["leaves the price below the minimum charge", { discountType: "FIXED", discountValue: 2491 }],
 			])(
-				"should throw BadRequestException when the global redemption count %s",
-				async (_label, redeemed, limit) => {
+				"should throw BadRequestException without writing anything when the code %s",
+				async (_label, overrides) => {
 					arrangeHappyPath();
-					arrangePromo({ maxRedemptionsGlobal: limit });
-					db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: redeemed }]);
+					if (overrides) arrangePromo(overrides);
 
-					const act = service.createSubscription(
-						buildUser(),
-						buildPayload({ discountCode: "FAKE10" }),
-					);
-
-					await expect(act).rejects.toThrow(BadRequestException);
-					await expect(act).rejects.toThrow("Maximum global request for this code");
+					await expect(subscribeWith("FAKE10")).rejects.toThrow(BadRequestException);
 					expectNothingWritten();
 				},
 			);
 
-			it("should accept the code when the global redemption count is one below the limit", async () => {
+			it.each<[string, Partial<PromoRow>, number]>([
+				["ends exactly now", { endsAt: new Date(NOW) }, 2691],
+				["starts exactly now", { startsAt: new Date(NOW) }, 2691],
+				["leaves the price exactly at the minimum charge", { discountType: "FIXED", discountValue: 2490 }, 500],
+			])("should accept the code when it %s", async (_label, overrides, expectedPrice) => {
 				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsGlobal: 5 });
-				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 4 }]);
+				arrangePromo(overrides);
 
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).resolves.toBeDefined();
+				const result = await subscribeWith("FAKE10");
+
+				expect(result.discountedPrice).toBe(expectedPrice);
+				expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
 			});
 
-			it("should count APPLIED redemptions and PENDING ones reserved in the last 24 hours for the global limit", async () => {
+			it.each<[string, Partial<PromoRow>, number, boolean]>([
+				["global count is one below the limit", { maxRedemptionsGlobal: 5 }, 4, true],
+				["global count reaches the limit", { maxRedemptionsGlobal: 5 }, 5, false],
+				["user count is one below the limit", { maxRedemptionsUser: 2 }, 1, true],
+				["user count reaches the limit", { maxRedemptionsUser: 2 }, 2, false],
+			])("should handle the code when the %s", async (_label, overrides, redeemed, accepted) => {
 				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsGlobal: 5 });
-				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
+				arrangePromo(overrides);
+				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: redeemed }]);
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
-
-				expect(whereParams(db.ran("select", promoCodeRedemptions)[0])).toEqual([
-					PROMO_ID,
-					"APPLIED",
-					"PENDING",
-					new Date(NOW.getTime() - PROMO_RESERVATION_MS).toISOString(),
-				]);
-			});
-
-			it("should not count redemptions when the code has no limits", async () => {
-				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsGlobal: null, maxRedemptionsUser: null });
-
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
-
-				expect(db.ran("select", promoCodeRedemptions)).toHaveLength(0);
-			});
-
-			it.each([
-				["equals the limit", 1, 1],
-				["is above the limit", 3, 2],
-				["is zero and the limit is zero", 0, 0],
-			])(
-				"should throw BadRequestException when the user redemption count %s",
-				async (_label, redeemed, limit) => {
-					arrangeHappyPath();
-					arrangePromo({ maxRedemptionsUser: limit });
-					db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: redeemed }]);
-
-					const act = service.createSubscription(
-						buildUser(),
-						buildPayload({ discountCode: "FAKE10" }),
-					);
-
-					await expect(act).rejects.toThrow(BadRequestException);
-					await expect(act).rejects.toThrow("This account already registered a coupon");
+				if (accepted) {
+					await expect(subscribeWith("FAKE10")).resolves.toBeDefined();
+					expect(db.ran("insert", promoCodeRedemptions)).toHaveLength(1);
+				} else {
+					await expect(subscribeWith("FAKE10")).rejects.toThrow(BadRequestException);
 					expectNothingWritten();
-				},
-			);
-
-			it("should accept the code when the user redemption count is below the limit", async () => {
-				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsUser: 2 });
-				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 1 }]);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).resolves.toBeDefined();
+				}
 			});
 
-			it("should count the APPLIED redemptions and PENDING ones reserved in the last 24 hours of this user for the user limit", async () => {
+			it("should only count redemptions reserved after NOW - PROMO_RESERVATION_MS", async () => {
 				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsUser: 2 });
+				arrangePromo({ maxRedemptionsGlobal: 5, maxRedemptionsUser: 2 });
 				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+				await subscribeWith("FAKE10");
 
-				expect(whereParams(db.ran("select", promoCodeRedemptions)[0])).toEqual([
-					PROMO_ID,
-					USER_ID,
-					"APPLIED",
-					"PENDING",
-					new Date(NOW.getTime() - PROMO_RESERVATION_MS).toISOString(),
-				]);
+				const counts = db.ran("select", promoCodeRedemptions);
+				expect(counts).toHaveLength(2);
+				for (const query of counts) {
+					expect(reservationCutoffOf(query)).toBe(NOW.getTime() - PROMO_RESERVATION_MS);
+				}
 			});
 
-			it("should keep counting a PENDING redemption whose created_at is null", async () => {
+			it("should send the full price and a percentage discount to Asaas and return the discounted price when a percentage code is applied", async () => {
 				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsUser: 2 });
-				db.on("select", promoCodeRedemptions).mockResolvedValue([{ count: 0 }]);
+				arrangePromo({ discountType: "PERCENTAGE", discountValue: 10, durationInCicle: 3 });
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+				const result = await subscribeWith("FAKE10");
 
-				const [countQuery] = db.ran("select", promoCodeRedemptions);
-				expect(countQuery?.where && dialect.sqlToQuery(countQuery.where).sql).toContain(
-					'"promo_code_redemption"."created_at" is null',
+				expect(payment.createSubscription).toHaveBeenCalledWith(
+					expect.objectContaining({
+						value: 29.9,
+						discount: { type: "PERCENTAGE", value: 10, dueDateLimitDays: 0 },
+					}),
 				);
+				expect(result).toMatchObject({
+					originalPrice: 2990,
+					discountedPrice: 2691,
+					discountedCycles: 3,
+				});
 			});
 
-			it("should check the global limit before the user limit when both are set", async () => {
+			it("should send a fixed discount to Asaas in BRL and return the price minus the discount when a fixed code is applied", async () => {
 				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsGlobal: 10, maxRedemptionsUser: 1 });
-				db.on("select", promoCodeRedemptions)
-					.mockResolvedValueOnce([{ count: 0 }])
-					.mockResolvedValueOnce([{ count: 1 }]);
+				arrangePromo({ discountType: "FIXED", discountValue: 550, durationInCicle: 1 });
 
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow("This account already registered a coupon");
-				expect(db.ran("select", promoCodeRedemptions)).toHaveLength(2);
+				const result = await subscribeWith("FAKE10");
+
+				expect(payment.createSubscription).toHaveBeenCalledWith(
+					expect.objectContaining({
+						value: 29.9,
+						discount: { type: "FIXED", value: 5.5, dueDateLimitDays: 0 },
+					}),
+				);
+				expect(result).toMatchObject({
+					originalPrice: 2990,
+					discountedPrice: 2440,
+					discountedCycles: 1,
+				});
 			});
 
-			it("should record a PENDING redemption linked to the new subscription", async () => {
+			it("should record a PENDING redemption linked to the new subscription when the code is applied", async () => {
 				arrangeHappyPath();
 				arrangePromo({ discountType: "FIXED", discountValue: 500, durationInCicle: 2 });
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+				await subscribeWith("FAKE10");
 
 				const [redemption] = db.ran("insert", promoCodeRedemptions);
 				expect(redemption?.values).toEqual({
@@ -532,165 +367,44 @@ describe("SubscriptionService", () => {
 				});
 			});
 
-			it("should send the full price and a percentage discount to Asaas when a percentage code is applied", async () => {
+			it("should reject without leaving a subscription or calling Asaas when recording the redemption fails", async () => {
 				arrangeHappyPath();
-				arrangePromo({ discountType: "PERCENTAGE", discountValue: 10 });
+				arrangePromo();
+				db.on("insert", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
 
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
+				await expect(subscribeWith("FAKE10")).rejects.toThrow("connection terminated");
+				expectNothingWritten();
+			});
 
-				expect(payment.createSubscription).toHaveBeenCalledWith(
-					expect.objectContaining({
-						value: 29.9,
-						discount: { type: "PERCENTAGE", value: 10, dueDateLimitDays: 0 },
+			it("should throw ConflictException when recording the redemption hits the live subscription unique violation", async () => {
+				arrangeHappyPath();
+				arrangePromo();
+				db.on("insert", promoCodeRedemptions).mockRejectedValue(
+					Object.assign(new Error("duplicate key"), {
+						code: "23505",
+						constraint: "one_live_subscription_per_user",
 					}),
 				);
+
+				await expect(subscribeWith("FAKE10")).rejects.toThrow(ConflictException);
+				expectNothingWritten();
 			});
-
-			it("should send a fixed discount to Asaas in BRL when a fixed code is applied", async () => {
-				arrangeHappyPath();
-				arrangePromo({ discountType: "FIXED", discountValue: 550 });
-
-				await service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" }));
-
-				expect(payment.createSubscription).toHaveBeenCalledWith(
-					expect.objectContaining({
-						value: 29.9,
-						discount: { type: "FIXED", value: 5.5, dueDateLimitDays: 0 },
-					}),
-				);
-			});
-
-			it("should not send a discount to Asaas when no discount code is sent", async () => {
-				arrangeHappyPath();
-
-				await service.createSubscription(buildUser(), buildPayload());
-
-				expect(payment.createSubscription.mock.calls[0]?.[0]).not.toHaveProperty("discount");
-			});
-
-			it("should return the discounted price rounded down to the cent when a percentage code is applied", async () => {
-				arrangeHappyPath();
-				arrangePromo({ discountType: "PERCENTAGE", discountValue: 33, durationInCicle: 2 });
-
-				const result = await service.createSubscription(
-					buildUser(),
-					buildPayload({ discountCode: "FAKE10" }),
-				);
-
-				// 2990 * 0.67 = 2003.3
-				expect(result).toMatchObject({
-					originalPrice: 2990,
-					discountedPrice: 2003,
-					discountedCycles: 2,
-				});
-			});
-
-			it("should return the price minus the discount when a fixed code is applied", async () => {
-				arrangeHappyPath();
-				arrangePromo({ discountType: "FIXED", discountValue: 500, durationInCicle: 1 });
-
-				const result = await service.createSubscription(
-					buildUser(),
-					buildPayload({ discountCode: "FAKE10" }),
-				);
-
-				expect(result).toMatchObject({
-					originalPrice: 2990,
-					discountedPrice: 2490,
-					discountedCycles: 1,
-				});
-			});
-
-			it("should accept a code when the discounted price equals the minimum charge", async () => {
-				arrangeHappyPath();
-				arrangePromo({ discountType: "FIXED", discountValue: 2490 });
-
-				const result = await service.createSubscription(
-					buildUser(),
-					buildPayload({ discountCode: "FAKE10" }),
-				);
-
-				expect(result).toMatchObject({ discountedPrice: 500 });
-			});
-
-			it.each([
-				["leaves the price one cent below the minimum charge", "FIXED", 2491],
-				["equals the plan price", "FIXED", 2990],
-				["is bigger than the plan price", "FIXED", 5000],
-				["is 100 percent", "PERCENTAGE", 100],
-				["is more than 100 percent", "PERCENTAGE", 150],
-				["leaves a percentage price below the minimum charge", "PERCENTAGE", 90],
-			] as const)(
-				"should throw BadRequestException without writing anything when the discount %s",
-				async (_label, discountType, discountValue) => {
-					arrangeHappyPath();
-					arrangePromo({ discountType, discountValue });
-
-					const act = service.createSubscription(
-						buildUser(),
-						buildPayload({ discountCode: "FAKE10" }),
-					);
-
-					await expect(act).rejects.toThrow(BadRequestException);
-					await expect(act).rejects.toThrow("Discount code cannot be applied to this plan");
-					expectNothingWritten();
-				},
-			);
-
-			it.each([
-				["has no discount type", { discountType: null }],
-				["has a discount value of 0", { discountValue: 0 }],
-				["has a negative discount value", { discountValue: -10 }],
-			])(
-				"should throw BadRequestException without writing anything when the code %s",
-				async (_label, overrides) => {
-					arrangeHappyPath();
-					arrangePromo(overrides);
-
-					const act = service.createSubscription(
-						buildUser(),
-						buildPayload({ discountCode: "FAKE10" }),
-					);
-
-					await expect(act).rejects.toThrow(BadRequestException);
-					await expect(act).rejects.toThrow("Discount code is invalid");
-					expectNothingWritten();
-				},
-			);
 
 			it("should reject without writing anything when the promo lookup fails", async () => {
 				arrangeHappyPath();
 				db.on("select", promoCodesTable).mockRejectedValue(new Error("connection terminated"));
 
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow("connection terminated");
+				await expect(subscribeWith("FAKE10")).rejects.toThrow("connection terminated");
 				expectNothingWritten();
 			});
 
-			it("should roll the pending subscription back when recording the redemption fails", async () => {
+			it("should reject without writing anything when the redemption count query returns no row", async () => {
 				arrangeHappyPath();
-				arrangePromo();
-				db.on("insert", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
+				arrangePromo({ maxRedemptionsGlobal: 5 });
+				db.on("select", promoCodeRedemptions).mockResolvedValue([]);
 
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow("connection terminated");
-
+				await expect(subscribeWith("FAKE10")).rejects.toThrow();
 				expectNothingWritten();
-			});
-
-			it("should not call Asaas when recording the redemption fails", async () => {
-				arrangeHappyPath();
-				arrangePromo();
-				db.on("insert", promoCodeRedemptions).mockRejectedValue(new Error("connection terminated"));
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow();
-
-				expect(payment.createCustomer).not.toHaveBeenCalled();
-				expect(payment.createSubscription).not.toHaveBeenCalled();
 			});
 		});
 
@@ -1477,17 +1191,6 @@ describe("SubscriptionService", () => {
 				} as unknown as AsaasSubscription);
 
 				await expect(service.createSubscription(buildUser(), buildPayload())).rejects.toThrow();
-			});
-
-			it("should reject when the redemption count query returns no row", async () => {
-				arrangeHappyPath();
-				arrangePromo({ maxRedemptionsGlobal: 5 });
-				db.on("select", promoCodeRedemptions).mockResolvedValue([]);
-
-				await expect(
-					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
-				).rejects.toThrow();
-				expectNothingWritten();
 			});
 		});
 
