@@ -150,11 +150,22 @@ describe("isGenerating", () => {
 });
 
 describe("buildDocumentRequest", () => {
-	it("should add the conversation oldest first with speaker labels when there is history", () => {
-		const request = buildDocumentRequest({ prompt: "Faz", history: RUN_INPUT.history, chunks: [] });
+	it("should send only the teacher's message when there is no history or file", () => {
+		expect(buildDocumentRequest({ prompt: "Faz uma prova", history: [], chunks: [] })).toBe(
+			"Pedido do professor:\nFaz uma prova",
+		);
+	});
 
-		expect(request).toContain(
-			"PROFESSOR: Sou professora de biologia do 7º ano\nMATIAS: Que bom! Como posso ajudar?",
+	it("should add the conversation oldest first with speaker labels, skipping empty messages", () => {
+		const request = buildDocumentRequest({
+			prompt: "Faz",
+			history: [...RUN_INPUT.history, { role: "IA", content: null }, { role: "USER", content: "" }],
+			chunks: [],
+		});
+
+		expect(request).toBe(
+			"Pedido do professor:\nFaz\n\nConversa até aqui (da mais antiga para a mais recente):\n" +
+				"PROFESSOR: Sou professora de biologia do 7º ano\nMATIAS: Que bom! Como posso ajudar?",
 		);
 	});
 
@@ -408,6 +419,10 @@ describe("DocumentTurnService", () => {
 
 		it.each([
 			[new BadGatewayException("The AI returned an invalid document"), "INVALID_OUTPUT"],
+			[
+				new UnprocessableEntityException("The AI could not produce a valid change"),
+				"INVALID_OUTPUT",
+			],
 			[
 				new UnprocessableEntityException(
 					"The request did not result in any change to the document",

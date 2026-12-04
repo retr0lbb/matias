@@ -229,6 +229,7 @@ describe("streamWithTools", () => {
 
 		const chunks = await collect(streamWithTools(client, buildRequest(), runtime, STARTED_AT));
 
+		expect(MAX_TOOL_ROUNDS).toBe(4);
 		expect(generateContentStream).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS + 1);
 		expect(execute).toHaveBeenCalledTimes(MAX_TOOL_ROUNDS);
 		expect(generateContentStream.mock.calls[MAX_TOOL_ROUNDS]?.[0].config).not.toHaveProperty(
