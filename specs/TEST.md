@@ -124,50 +124,41 @@ Rules:
 - Do not mock the class under test itself, and do not mock pure helper functions that are part of the class's own logic.
 - Do not use `any` to silence type errors in mocks. Use `Partial<T>`, `Mocked<T>`, `MockedFunction<T>` or a typed factory.
 
-## 7. What to cover (edge cases checklist)
+## 7. What to cover (safety net)
 
-The goal is to cover **all relevant edge cases of the class**. Before writing tests, read the class and list every public method, then every branch inside each one. For each method, go through this checklist and write a test for every item that applies:
+Tests are a **safety net**, not a line-by-line mirror of the class. Before writing tests, read the class and list its public methods and failure paths. Cover:
 
-**Control flow**
-- Happy path.
-- Every `if` / `else` / `switch` / ternary / `??` / `?.` / `&&` / `||` branch.
-- Early returns and guard clauses.
-- Loops with zero, one and many items.
-
-**Inputs**
-- `null` and `undefined` (when the type allows them or the code does not guard against them).
-- Empty string, empty array, empty object.
-- Boundary values: `0`, negative numbers, `1`, max/min allowed, off-by-one on limits and pagination.
-- Duplicate items, unsorted items, very large collections when relevant.
-- Invalid or unexpected formats when the class parses or validates data (dates, emails, IDs, enums).
-
-**Dependencies**
-- Dependency returns a value / `null` / empty result.
-- Dependency **throws** or rejects: verify the error is propagated, wrapped or handled as the code intends.
-- Dependency is called with the exact expected arguments (`toHaveBeenCalledWith`), the expected number of times (`toHaveBeenCalledTimes`), and **not called** when it should not be (`not.toHaveBeenCalled`).
-- Order of calls when order matters (`mock.invocationCallOrder` or sequential assertions).
-
-**Errors**
-- Every `throw` in the class: assert the **exception type** and, when meaningful, the message or payload.
-- Every `catch` block: assert what is returned, logged or rethrown.
-- Async: use `await expect(...).rejects.toThrow(...)`. Never leave a promise unawaited.
-
-**State and side effects**
-- Objects passed in are not mutated unexpectedly (or are mutated when that is the intent).
-- Returned objects have the right shape and values (`toEqual` / `toMatchObject`), including fields that must be **absent** (e.g. password hash never returned).
-- Events emitted, logs written and cache invalidations triggered, via the mocked collaborator.
-
-**Nest-specific**
+- Every `throw` and `catch`, and every dependency reject: assert the exception type (and message/payload when meaningful) and what is returned, wrapped or rethrown.
+- Compensation and cleanup paths (rollbacks, refunds, releasing resources after a failure).
+- Real boundaries **once** (limit−1 and limit), using `it.each`.
+- Return value shape and values (`toEqual` / `toMatchObject`), including fields that must be **absent** (e.g. password hash never returned).
+- Data sent to external services (payloads, amounts, identifiers), since that is the contract with the outside world.
 - Guards, pipes, interceptors and filters: test their own logic in isolation (e.g. call `canActivate` with a mocked `ExecutionContext`).
-- Controllers (only when explicitly in scope): test that they delegate to the service with the right arguments and return/propagate its result. Do **not** test HTTP behavior, routing or serialization (that is integration territory).
-- Decorator metadata, DI wiring and module imports are **out of scope** for unit tests.
+- Controllers (only when explicitly in scope): test that they delegate to the service and return/propagate its result. Do **not** test HTTP behavior, routing or serialization.
+
+Async: use `await expect(...).rejects.toThrow(...)`. Never leave a promise unawaited.
+
+**Do not test**
+
+- Lookup-by-id / filter arguments already implied by a behavior test.
+- Call counts or call order, unless order is the contract.
+- `not.toHaveBeenCalled`, unless the absence is a guarantee.
+- DI wiring, decorator metadata, module imports, or "should be defined".
+- Logs, unless they are the only signal of an orphaned resource.
+- Per-field duplicated boundaries (test the boundary once, not for each field).
+
 
 ## 8. Assertions
 
 - Be specific: prefer `toEqual`, `toBe`, `toHaveBeenCalledWith` and `rejects.toThrow(SpecificError)` over loose checks like `toBeTruthy()`.
 - Every test must contain at least one meaningful assertion.
 - Do not assert on implementation details that would break on a harmless refactor (e.g. private method calls). Test through the public API.
+- A test must fail on a behavior regression and pass on a behavior-preserving refactor.
 - Do not use snapshot tests unless explicitly asked.
+
+## Shared test helpers
+
+When a spec's scaffolding (mock factories, builders, fixtures) exceeds ~100 lines, move it to `<file>.testing.ts` next to the spec (e.g. `subscription.service.testing.ts`). Such files are excluded from the build via `tsconfig.build.json`.
 
 ## 9. Test data
 
@@ -194,7 +185,7 @@ The goal is to cover **all relevant edge cases of the class**. Before writing te
 3. List public methods and, for each one, every branch and error path.
 4. Write the spec following sections 5-9.
 5. Run only that spec: `npx vitest run path/to/file.spec.ts`.
-6. Check coverage for that file: `npx vitest run path/to/file.spec.ts --coverage` (scope the report to the file under test if needed via `--coverage.include`). Look at uncovered lines/branches and add tests for any that represent real behavior. There is no numeric threshold, but uncovered branches must be justified or covered.
+6. Check coverage for that file: `npx vitest run path/to/file.spec.ts --coverage` (scope the report to the file under test if needed via `--coverage.include`). Compare against the coverage baseline measured before your change; any lost branch must be listed and either covered or justified. There is no numeric threshold.
 7. Fix failures. If a test reveals what looks like a **bug in the source**, do not change the source silently: report it and either leave the test failing with a clear note or ask how to proceed.
 8. If a pre-existing spec fails for reasons unrelated to the requested work, **report it** and ask before fixing it.
 9. Run the full unit suite (`npm test`) to confirm nothing else broke, and `npm run lint`.
@@ -206,7 +197,7 @@ The goal is to cover **all relevant edge cases of the class**. Before writing te
 - [ ] Spec file is next to the source file and named `*.spec.ts`.
 - [ ] All dependencies mocked via `Test.createTestingModule`.
 - [ ] Every public method has its own `describe`.
-- [ ] Every branch, error path and edge case from section 7 is covered or explicitly justified as not applicable.
+- [ ] Every failure path covered; no lost branch vs baseline unless justified.
 - [ ] No integration/e2e tests, no real I/O.
 - [ ] Vitest `vi.*` API is used (no `jest.*`).
 - [ ] Test names are in English and describe behavior.

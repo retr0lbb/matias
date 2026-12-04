@@ -40,6 +40,6 @@ npx vitest run <path/to/file.spec.ts> --coverage
 - Spec files live next to the source and are named `*.spec.ts`.
 - Structure: one top-level `describe` = class, one nested `describe` per public method, Arrange/Act/Assert, `vi.clearAllMocks()` in `afterEach`.
 - Prefer typed mock factories (`MockedFunction<Owner['method']>`) over `any`, and avoid `Mocked<T>` class references that trip the `typescript(unbound-method)` lint rule.
-- Cover happy paths, every branch, guard clauses, empty/boundary inputs, dependency throw/reject paths, and every `throw`/`catch`.
+- Cover every failure path and the essential edge cases; assert outcomes, not internals (see specs/TEST.md §7).
 - Test names in English, in the form `should <expected result> when <condition>`.
 - Never commit `it.only`/`describe.only`/`it.skip`, `console.log`, or snapshot tests (unless asked).
