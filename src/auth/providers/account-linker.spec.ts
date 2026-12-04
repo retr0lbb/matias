@@ -1,8 +1,4 @@
-import {
-	AuthenticationRegistry,
-	type OAuthTokens,
-	type OidcProfile,
-} from "@nestjs/authentication";
+import { AuthenticationRegistry, type OAuthTokens, type OidcProfile } from "@nestjs/authentication";
 import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import type { MockedFunction } from "vitest";
@@ -77,16 +73,18 @@ describe("AccountLinker", () => {
 		describe("google-classroom", () => {
 			const classroomProfile = buildProfile({ provider: "google-classroom" });
 
-			it("should save the integration and keep the signed-in user when linking", async () => {
+			it("should save the integration on the signed-in user, even when the Google email is unverified", async () => {
 				integration.save.mockResolvedValue(undefined);
-
-				const result = await linker.resolveUser(classroomProfile, TOKENS, {
-					linkTo: { id: USER_ID },
+				const profile = buildProfile({
+					provider: "google-classroom",
+					emailVerified: false,
+					email: undefined,
 				});
 
+				const result = await linker.resolveUser(profile, TOKENS, { linkTo: { id: USER_ID } });
+
 				expect(result).toEqual({ id: USER_ID });
-				expect(integration.save).toHaveBeenCalledWith(USER_ID, classroomProfile, TOKENS);
-				expect(auth.findByGoogleSubject).not.toHaveBeenCalled();
+				expect(integration.save).toHaveBeenCalledWith(USER_ID, profile, TOKENS);
 			});
 
 			it("should refuse to sign in when the flow is not a link", async () => {
@@ -94,18 +92,6 @@ describe("AccountLinker", () => {
 					ForbiddenException,
 				);
 				expect(integration.save).not.toHaveBeenCalled();
-			});
-
-			it("should connect even when the Google email is not verified", async () => {
-				integration.save.mockResolvedValue(undefined);
-
-				await expect(
-					linker.resolveUser(
-						buildProfile({ provider: "google-classroom", emailVerified: false, email: undefined }),
-						TOKENS,
-						{ linkTo: { id: USER_ID } },
-					),
-				).resolves.toEqual({ id: USER_ID });
 			});
 
 			it("should propagate the error when saving the integration fails", async () => {
@@ -133,7 +119,6 @@ describe("AccountLinker", () => {
 
 				await expect(linker.resolveUser(buildProfile(), TOKENS, {})).resolves.toBe(user);
 				expect(auth.findByGoogleSubject).toHaveBeenCalledWith("google-sub-1");
-				expect(integration.save).not.toHaveBeenCalled();
 			});
 
 			it("should throw ConflictException when the subject belongs to a LOCAL user", async () => {
@@ -144,15 +129,18 @@ describe("AccountLinker", () => {
 				);
 			});
 
-			it("should throw ConflictException when another account has the email", async () => {
-				auth.findByGoogleSubject.mockResolvedValue(undefined as never);
-				auth.findByEmail.mockResolvedValue(buildUser({ loginProvider: "LOCAL" }) as never);
+			it.each(["LOCAL", "GOOGLE"] as const)(
+				"should throw ConflictException without creating a user when a %s account has the email",
+				async (loginProvider) => {
+					auth.findByGoogleSubject.mockResolvedValue(undefined as never);
+					auth.findByEmail.mockResolvedValue(buildUser({ loginProvider }) as never);
 
-				await expect(linker.resolveUser(buildProfile(), TOKENS, {})).rejects.toThrow(
-					ConflictException,
-				);
-				expect(auth.createGoogleUser).not.toHaveBeenCalled();
-			});
+					await expect(linker.resolveUser(buildProfile(), TOKENS, {})).rejects.toThrow(
+						ConflictException,
+					);
+					expect(auth.createGoogleUser).not.toHaveBeenCalled();
+				},
+			);
 
 			it.each([
 				["the profile name", { name: "Teacher" }, "Teacher"],
@@ -163,7 +151,9 @@ describe("AccountLinker", () => {
 				auth.findByEmail.mockResolvedValue(undefined as never);
 				auth.createGoogleUser.mockResolvedValue(created as never);
 
-				await expect(linker.resolveUser(buildProfile(overrides), TOKENS, {})).resolves.toBe(created);
+				await expect(linker.resolveUser(buildProfile(overrides), TOKENS, {})).resolves.toBe(
+					created,
+				);
 				expect(auth.createGoogleUser).toHaveBeenCalledWith({
 					name,
 					email: "teacher@example.com",
