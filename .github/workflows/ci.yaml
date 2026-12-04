@@ -1,0 +1,142 @@
+name: CI
+
+# lint, build e testes unitarios rodam em todo PR (para main e para deploy).
+# O e2e (com Postgres) so roda em PR para o branch `deploy`.
+#
+# IMPORTANTE: o e2e e filtrado com `if:` no JOB, nao com `branches:` no
+# workflow. Um job pulado por `if:` conta como sucesso para checks
+# obrigatorios; um workflow que nem chega a rodar deixa o check "pendente"
+# para sempre e trava o merge.
+on:
+  pull_request:
+    branches: [main, deploy]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24" # ajuste para o mesmo Node do seu Dockerfile
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      # Sem `version:`, le o campo "packageManager" do package.json.
+      # Se ele nao existir, adicione `with: { version: 10 }`.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
+  unit:
+    name: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # O teste do PdfRendererService usa Chromium de verdade (sem mocks),
+      # entao o runner precisa do navegador e das bibliotecas do sistema.
+      # Se o projeto usa `playwright-core`, troque por:
+      #   pnpm exec playwright-core install --with-deps chromium
+      - name: Cache do Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Instala Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - run: pnpm test
+
+      # O teste grava PDFs/HTML em .tmp/assessment-pdf para conferir a
+      # paginacao "no olho". Guardamos por 3 dias, mesmo se o teste falhar.
+      - name: Guarda os PDFs gerados
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: assessment-pdfs
+          path: .tmp/assessment-pdf
+          if-no-files-found: ignore
+          retention-days: 3
+
+  e2e:
+    name: e2e
+    if: github.base_ref == 'deploy' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: matias_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d matias_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      # CONFIRA: o nome da variavel que o seu drizzle.config e o e2e leem.
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/matias_test
+      # Adicione aqui as outras variaveis que o e2e exige, com valores FALSOS
+      # (nunca segredos reais), por exemplo:
+      # GOOGLE_TOKEN_ENC_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # Remova estes dois passos se o e2e nao renderiza PDF.
+      - name: Cache do Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Instala Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      # Remova este passo se o proprio e2e aplica as migrations.
+      - name: Aplica as migrations no banco de teste
+        run: pnpm db:migrate
+
+      - run: pnpm test:e2e
