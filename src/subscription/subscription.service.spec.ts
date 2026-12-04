@@ -16,7 +16,8 @@ import { promoCodeRedemptions } from "../db/schemas/promo-code-redemptions.js";
 import { promoCodesTable } from "../db/schemas/promo-codes.js";
 import { subscriptionTable } from "../db/schemas/subscriptions.js";
 import { userTable } from "../db/schemas/user.js";
-import type { AsaasPayment, AsaasSubscription } from "../payment/dto/asaas-subscription.dto.js";
+import type { AsaasCustomer } from "../payment/dto/asaas-customer.dto.js";
+import type { AsaasPayment,AsaasSubscription } from "../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../payment/payment.service.js";
 import {
 	CLEANUP_STATUS_ENUM,
@@ -763,6 +764,26 @@ describe("SubscriptionService", () => {
 					expect(payment.createSubscription).toHaveBeenCalledTimes(subscriptionCalls);
 				},
 			);
+
+			it("should reject, mark the intent FAILED and release its redemption when the Asaas customer has no id", async () => {
+				arrangeHappyPath();
+				arrangePromo();
+				payment.createCustomer.mockResolvedValue({
+					...buildAsaasCustomer(),
+					id: undefined,
+				} as unknown as AsaasCustomer);
+
+				await expect(
+					service.createSubscription(buildUser(), buildPayload({ discountCode: "FAKE10" })),
+				).rejects.toThrow("No customer provided");
+
+				expectMarkedFailed();
+				expect(whereParams(db.ran("delete", promoCodeRedemptions)[0])).toEqual([
+					SUBSCRIPTION_ID,
+					"PENDING",
+				]);
+				expect(payment.createSubscription).not.toHaveBeenCalled();
+			});
 
 			it("should rethrow, mark the intent FAILED and release its redemption when the Asaas subscription has no id", async () => {
 				arrangeHappyPath();
