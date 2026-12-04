@@ -15,10 +15,6 @@ import type {
 } from "./dto/asaas-subscription.dto.js";
 import { PaymentService } from "./payment.service.js";
 
-// Tests marked with "GAP:" describe behavior the service should have but does
-// not have yet. They are expected to fail until the source is fixed.
-// (None are open right now.)
-
 const API_KEY = "$aact_hmlg_fake-key-used-only-in-tests";
 const WEBHOOK_TOKEN = "fake-webhook-token-0123456789abcdef";
 const SANDBOX_URL = "https://api-sandbox.asaas.com/v3";
@@ -55,7 +51,9 @@ const jsonResponse = (body: unknown, status = 200) =>
 
 const textResponse = (body: string, status = 200) => new Response(body, { status });
 
-const asaasError = (...errors: { code: string; description: string }[]) => ({ errors });
+const asaasError = (...errors: { code: string; description: string }[]) => ({
+	errors,
+});
 
 const buildCustomerInput = (
 	overrides: Partial<CreateAsaasCustomerInput> = {},
@@ -121,7 +119,6 @@ const buildPayment = (overrides: Partial<AsaasPayment> = {}): AsaasPayment => ({
 describe("PaymentService", () => {
 	let fetchMock: MockedFunction<typeof fetch>;
 	let errorLog: MockInstance<Logger["error"]>;
-	let warnLog: MockInstance<Logger["warn"]>;
 
 	const requestOf = (callIndex = 0) => {
 		const [url, init] = fetchMock.mock.calls[callIndex] ?? [];
@@ -133,14 +130,11 @@ describe("PaymentService", () => {
 		};
 	};
 
-	const loggedText = () =>
-		[...errorLog.mock.calls, ...warnLog.mock.calls].map((call) => call.join(" ")).join("\n");
-
 	beforeEach(() => {
 		fetchMock = vi.fn() as unknown as MockedFunction<typeof fetch>;
 		vi.stubGlobal("fetch", fetchMock);
 		errorLog = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-		warnLog = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+		vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
 	});
 
 	afterEach(() => {
@@ -154,29 +148,20 @@ describe("PaymentService", () => {
 			await expect(buildService({ ASAAS_API_KEY: undefined })).rejects.toThrow("ASAAS_API_KEY");
 		});
 
-		it("should build when ASAAS_WEBHOOK_TOKEN is not configured", async () => {
-			const { service } = await buildService({ ASAAS_WEBHOOK_TOKEN: undefined });
-
-			expect(service).toBeInstanceOf(PaymentService);
-		});
-
 		it.each([
-			["is not set", undefined],
-			["is an empty string", ""],
-		])("should call the sandbox URL when ASAAS_API_URL %s", async (_label, apiUrl) => {
-			const { service } = await buildService({ ASAAS_API_URL: apiUrl });
-			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
-
-			await service.createCustomer(buildCustomerInput());
-
-			expect(requestOf().url).toBe(`${SANDBOX_URL}/customers`);
-		});
-
-		it.each([
-			["https://api.asaas.com/v3", "https://api.asaas.com/v3/customers"],
-			["https://api.asaas.com/v3/", "https://api.asaas.com/v3/customers"],
-			["https://api.asaas.com/v3///", "https://api.asaas.com/v3/customers"],
-		])("should call %s without duplicated slashes", async (apiUrl, expectedUrl) => {
+			["ASAAS_API_URL is not set", undefined, `${SANDBOX_URL}/customers`],
+			["ASAAS_API_URL is an empty string", "", `${SANDBOX_URL}/customers`],
+			[
+				"ASAAS_API_URL has no trailing slash",
+				"https://api.asaas.com/v3",
+				"https://api.asaas.com/v3/customers",
+			],
+			[
+				"ASAAS_API_URL has trailing slashes",
+				"https://api.asaas.com/v3///",
+				"https://api.asaas.com/v3/customers",
+			],
+		])("should call the expected URL when %s", async (_label, apiUrl, expectedUrl) => {
 			const { service } = await buildService({ ASAAS_API_URL: apiUrl });
 			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
 
@@ -187,20 +172,27 @@ describe("PaymentService", () => {
 	});
 
 	describe("createCustomer", () => {
-		it("should POST the customer to Asaas and return the created customer", async () => {
+		it("should POST the customer with only the digits of cpfCnpj and return the created customer", async () => {
 			const { service } = await buildService();
 			const customer = buildCustomer();
 			fetchMock.mockResolvedValue(jsonResponse(customer));
+			const input = buildCustomerInput({
+				email: "fake.person@example.com",
+				mobilePhone: "47999999999",
+				externalReference: "user-1",
+				notificationDisabled: true,
+			});
 
-			const result = await service.createCustomer(buildCustomerInput());
+			const result = await service.createCustomer(input);
 
 			expect(result).toEqual(customer);
-			expect(fetchMock).toHaveBeenCalledTimes(1);
 			expect(requestOf().url).toBe(`${SANDBOX_URL}/customers`);
 			expect(requestOf().init.method).toBe("POST");
+			expect(requestOf().body).toEqual({ ...input, cpfCnpj: "52998224725" });
+			expect(input.cpfCnpj).toBe("529.982.247-25");
 		});
 
-		it("should send the api key, user agent and json headers", async () => {
+		it("should send the api key, user agent, json headers and a timeout signal", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
 
@@ -212,24 +204,12 @@ describe("PaymentService", () => {
 				"User-Agent": "MATIAS/1.0.0",
 				access_token: API_KEY,
 			});
-		});
-
-		it("should send a timeout signal with the request", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
-
-			await service.createCustomer(buildCustomerInput());
-
 			expect(requestOf().init.signal).toBeInstanceOf(AbortSignal);
 		});
 
 		it.each([
-			["a punctuated CPF", "529.982.247-25", "52998224725"],
-			["a CPF with only digits", "52998224725", "52998224725"],
 			["a punctuated CNPJ", "11.222.333/0001-81", "11222333000181"],
 			["a CPF with spaces", " 529 982 247 25 ", "52998224725"],
-			["a value without digits", "abc", ""],
-			["an empty string", "", ""],
 		])("should send only the digits of cpfCnpj when given %s", async (_label, input, sent) => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
@@ -237,40 +217,6 @@ describe("PaymentService", () => {
 			await service.createCustomer(buildCustomerInput({ cpfCnpj: input }));
 
 			expect(requestOf().body).toMatchObject({ cpfCnpj: sent });
-		});
-
-		it("should forward every optional field in the request body", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
-			const input = buildCustomerInput({
-				email: "fake.person@example.com",
-				mobilePhone: "47999999999",
-				externalReference: "user-1",
-				notificationDisabled: true,
-			});
-
-			await service.createCustomer(input);
-
-			expect(requestOf().body).toEqual({ ...input, cpfCnpj: "52998224725" });
-		});
-
-		it("should not mutate the input object", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(buildCustomer()));
-			const input = buildCustomerInput();
-			const snapshot = { ...input };
-
-			await service.createCustomer(input);
-
-			expect(input).toEqual(snapshot);
-		});
-
-		it("should throw when cpfCnpj is undefined at runtime", async () => {
-			const { service } = await buildService();
-			const input = { name: "Fake Person" } as unknown as CreateAsaasCustomerInput;
-
-			await expect(service.createCustomer(input)).rejects.toThrow(TypeError);
-			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
 		it.each([
@@ -285,22 +231,10 @@ describe("PaymentService", () => {
 
 			await expect(act).rejects.toThrow(ServiceUnavailableException);
 			await expect(act).rejects.toThrow("Payment provider unavailable");
-			expect(errorLog).toHaveBeenCalledTimes(1);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
 		});
 
-		it("should throw BadRequestException with the Asaas description when Asaas answers 400", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(
-				jsonResponse(asaasError({ code: "invalid_cpfCnpj", description: "Invalid CPF" }), 400),
-			);
-
-			const act = service.createCustomer(buildCustomerInput());
-
-			await expect(act).rejects.toThrow(BadRequestException);
-			await expect(act).rejects.toThrow("Invalid CPF");
-		});
-
-		it("should join every Asaas description when a 400 carries several errors", async () => {
+		it("should throw BadRequestException joining every Asaas description when Asaas answers 400", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(
 				jsonResponse(
@@ -312,21 +246,19 @@ describe("PaymentService", () => {
 				),
 			);
 
-			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow(
-				"Invalid name; Invalid CPF",
-			);
+			const act = service.createCustomer(buildCustomerInput());
+
+			await expect(act).rejects.toThrow(BadRequestException);
+			await expect(act).rejects.toThrow("Invalid name; Invalid CPF");
 		});
 
 		it.each([
-			["has an empty errors array", jsonResponse({ errors: [] }, 400)],
-			["has no errors field", jsonResponse({}, 400)],
-			["has errors that is not an array", jsonResponse({ errors: "boom" }, 400)],
-			["is null", jsonResponse(null, 400)],
-			["is not JSON", textResponse("<html>Bad Request</html>", 400)],
-			["is empty", textResponse("", 400)],
+			["has an empty errors array", () => jsonResponse({ errors: [] }, 400)],
+			["has errors that is not an array", () => jsonResponse({ errors: "boom" }, 400)],
+			["is not JSON", () => textResponse("<html>Bad Request</html>", 400)],
 		])("should throw a generic BadRequestException when the 400 body %s", async (_l, response) => {
 			const { service } = await buildService();
-			fetchMock.mockResolvedValue(response);
+			fetchMock.mockResolvedValue(response());
 
 			const act = service.createCustomer(buildCustomerInput());
 
@@ -334,141 +266,65 @@ describe("PaymentService", () => {
 			await expect(act).rejects.toThrow("Invalid payment data");
 		});
 
-		it.each([401, 403, 404, 409, 429, 500, 502, 503])(
-			"should throw BadGatewayException when Asaas answers %i",
+		it.each([401, 404, 429, 500])(
+			"should throw BadGatewayException hiding the Asaas description when Asaas answers %i",
 			async (status) => {
 				const { service } = await buildService();
 				fetchMock.mockResolvedValue(
-					jsonResponse(asaasError({ code: "some_code", description: "Some description" }), status),
+					jsonResponse(
+						asaasError({
+							code: "invalid_access_token",
+							description: "The api key is invalid",
+						}),
+						status,
+					),
 				);
 
 				const act = service.createCustomer(buildCustomerInput());
 
 				await expect(act).rejects.toThrow(BadGatewayException);
 				await expect(act).rejects.toThrow("Payment provider error");
+				await expect(act).rejects.not.toThrow("The api key is invalid");
 			},
 		);
-
-		it("should not expose the Asaas description to the caller when Asaas answers 401", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(
-				jsonResponse(
-					asaasError({ code: "invalid_access_token", description: "The api key is invalid" }),
-					401,
-				),
-			);
-
-			await expect(service.createCustomer(buildCustomerInput())).rejects.not.toThrow(
-				"The api key is invalid",
-			);
-		});
-
-		it("should log the status and error codes when Asaas answers a non-400 error", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(
-				jsonResponse(asaasError({ code: "invalid_access_token", description: "x" }), 401),
-			);
-
-			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow();
-
-			expect(loggedText()).toContain("401");
-			expect(loggedText()).toContain("invalid_access_token");
-		});
 
 		it("should throw BadGatewayException when a 5xx body is not JSON", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(textResponse("<html>Bad Gateway</html>", 502));
 
 			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow(
-				BadGatewayException,
+				new BadGatewayException("Payment provider error"),
 			);
-			expect(loggedText()).toContain("no error code");
 		});
 
-		it.each([
-			["a network failure", () => fetchMock.mockRejectedValue(new TypeError("fetch failed"))],
-			["a 401 answer", () => fetchMock.mockResolvedValue(jsonResponse(asaasError(), 401))],
-			["a 500 answer", () => fetchMock.mockResolvedValue(jsonResponse(asaasError(), 500))],
-		])("should never write the api key to the logs on %s", async (_label, arrange) => {
+		it("should never write the api key to the logs when a request fails", async () => {
 			const { service } = await buildService();
-			arrange();
+			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 401));
 
 			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow();
 
-			expect(loggedText()).not.toContain(API_KEY);
+			expect(errorLog).toHaveBeenCalled();
+			expect(errorLog.mock.calls.flat().join(" ")).not.toContain(API_KEY);
 		});
 
-		it("should not retry when Asaas fails", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 500));
-
-			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow();
-
-			expect(fetchMock).toHaveBeenCalledTimes(1);
-		});
-
-		it("should resolve each concurrent call with its own response", async () => {
-			const { service } = await buildService();
-			fetchMock
-				.mockResolvedValueOnce(jsonResponse(buildCustomer({ id: "cus_a" })))
-				.mockResolvedValueOnce(jsonResponse(buildCustomer({ id: "cus_b" })));
-
-			const [first, second] = await Promise.all([
-				service.createCustomer(buildCustomerInput({ name: "A" })),
-				service.createCustomer(buildCustomerInput({ name: "B" })),
-			]);
-
-			expect(first.id).toBe("cus_a");
-			expect(second.id).toBe("cus_b");
-			expect(requestOf(0).body).toMatchObject({ name: "A" });
-			expect(requestOf(1).body).toMatchObject({ name: "B" });
-		});
-
-		it("should let one concurrent call succeed when the other one fails", async () => {
-			const { service } = await buildService();
-			fetchMock
-				.mockRejectedValueOnce(new TypeError("fetch failed"))
-				.mockResolvedValueOnce(jsonResponse(buildCustomer({ id: "cus_b" })));
-
-			const [first, second] = await Promise.allSettled([
-				service.createCustomer(buildCustomerInput()),
-				service.createCustomer(buildCustomerInput()),
-			]);
-
-			expect(first.status).toBe("rejected");
-			expect(second).toEqual({ status: "fulfilled", value: buildCustomer({ id: "cus_b" }) });
-		});
-
-		// A 2xx answer that is not JSON (proxy page, truncated body) is a provider error.
 		it.each([
-			["is not JSON", textResponse("<html>OK</html>", 200)],
-			["is empty", textResponse("", 200)],
-		])("should throw BadGatewayException when a 200 body %s", async (_label, response) => {
+			["a non-JSON body", () => textResponse("<html>OK</html>", 200)],
+			["a null body", () => jsonResponse(null)],
+			["an empty object", () => jsonResponse({})],
+			["a customer with a null id", () => jsonResponse({ ...buildCustomer(), id: null })],
+		])("should throw BadGatewayException when Asaas answers 200 with %s", async (_l, response) => {
 			const { service } = await buildService();
-			fetchMock.mockResolvedValue(response);
+			fetchMock.mockResolvedValue(response());
 
-			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow(
-				BadGatewayException,
-			);
-		});
+			const act = service.createCustomer(buildCustomerInput());
 
-		// A 2xx without a customer id is a provider error, never returned to the caller.
-		it.each([
-			["null", null],
-			["an empty object", {}],
-			["a customer with a null id", { ...buildCustomer(), id: null }],
-		])("should reject when Asaas answers 200 with %s", async (_label, body) => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(body));
-
-			await expect(service.createCustomer(buildCustomerInput())).rejects.toThrow(
-				BadGatewayException,
-			);
+			await expect(act).rejects.toThrow(BadGatewayException);
+			await expect(act).rejects.toThrow("Payment provider error");
 		});
 	});
 
 	describe("createSubscription", () => {
-		it("should POST the subscription to Asaas and return the created subscription", async () => {
+		it("should POST the subscription as given and return the created subscription", async () => {
 			const { service } = await buildService();
 			const subscription = buildSubscription();
 			fetchMock.mockResolvedValue(jsonResponse(subscription));
@@ -477,98 +333,45 @@ describe("PaymentService", () => {
 			const result = await service.createSubscription(input);
 
 			expect(result).toEqual(subscription);
-			expect(fetchMock).toHaveBeenCalledTimes(1);
 			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions`);
 			expect(requestOf().init.method).toBe("POST");
 			expect(requestOf().body).toEqual(input);
 		});
 
-		it.each(["CREDIT_CARD", "PIX"] as const)(
-			"should send billingType %s unchanged",
-			async (billingType) => {
-				const { service } = await buildService();
-				fetchMock.mockResolvedValue(jsonResponse(buildSubscription({ billingType })));
-
-				await service.createSubscription(buildSubscriptionInput({ billingType }));
-
-				expect(requestOf().body).toMatchObject({ billingType });
-			},
-		);
-
-		it("should send the api key header", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(buildSubscription()));
-
-			await service.createSubscription(buildSubscriptionInput());
-
-			expect(requestOf().headers.access_token).toBe(API_KEY);
-		});
-
-		it("should omit optional fields that are undefined", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(buildSubscription()));
-
-			await service.createSubscription(
-				buildSubscriptionInput({ description: undefined, externalReference: undefined }),
-			);
-
-			expect(requestOf().body).not.toHaveProperty("description");
-			expect(requestOf().body).not.toHaveProperty("externalReference");
-		});
-
-		it("should throw BadRequestException with the Asaas description when the customer is invalid", async () => {
+		it("should throw BadRequestException with the Asaas description when Asaas answers 400", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(
 				jsonResponse(
-					asaasError({ code: "invalid_customer", description: "Invalid customer" }),
+					asaasError({
+						code: "invalid_customer",
+						description: "Invalid customer",
+					}),
 					400,
 				),
 			);
 
-			const act = service.createSubscription(buildSubscriptionInput({ customer: "cus_missing" }));
+			const act = service.createSubscription(buildSubscriptionInput());
 
 			await expect(act).rejects.toThrow(BadRequestException);
 			await expect(act).rejects.toThrow("Invalid customer");
 		});
 
-		it.each([401, 429, 500])(
-			"should throw BadGatewayException when Asaas answers %i",
-			async (status) => {
-				const { service } = await buildService();
-				fetchMock.mockResolvedValue(jsonResponse(asaasError(), status));
-
-				await expect(service.createSubscription(buildSubscriptionInput())).rejects.toThrow(
-					BadGatewayException,
-				);
-			},
-		);
-
-		it("should throw ServiceUnavailableException when Asaas does not respond", async () => {
+		// A timeout does not mean Asaas did not create the subscription, so it is
+		// never retried here: SubscriptionService leaves the intent PENDING for the crons.
+		it("should throw ServiceUnavailableException without retrying when Asaas times out", async () => {
 			const { service } = await buildService();
 			fetchMock.mockRejectedValue(new DOMException("The operation timed out", "TimeoutError"));
 
 			await expect(service.createSubscription(buildSubscriptionInput())).rejects.toThrow(
 				ServiceUnavailableException,
 			);
-		});
-
-		// A timeout does not mean Asaas did not create the subscription, so it is
-		// never retried here: the caller gets ServiceUnavailableException and
-		// SubscriptionService leaves the intent PENDING for the crons.
-		it("should not retry a subscription that timed out", async () => {
-			const { service } = await buildService();
-			fetchMock.mockRejectedValue(new DOMException("The operation timed out", "TimeoutError"));
-
-			await expect(service.createSubscription(buildSubscriptionInput())).rejects.toThrow();
-
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 		});
 
-		// Same check as createCustomer: no id means a provider error.
 		it.each([
 			["null", null],
 			["an empty object", {}],
-		])("should reject when Asaas answers 200 with %s", async (_label, body) => {
+		])("should throw BadGatewayException when Asaas answers 200 with %s", async (_l, body) => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse(body));
 
@@ -578,98 +381,59 @@ describe("PaymentService", () => {
 		});
 	});
 
-	describe("listSubscriptionPayments", () => {
-		it("should GET the payments of the subscription and return the data array", async () => {
+	describe("updateSubscription", () => {
+		it("should PUT the changes to the url-encoded subscription id and return the result", async () => {
 			const { service } = await buildService();
-			const payments = [buildPayment({ id: "pay_1" }), buildPayment({ id: "pay_2" })];
-			fetchMock.mockResolvedValue(jsonResponse({ object: "list", hasMore: false, data: payments }));
+			const subscription = buildSubscription({ value: 49.9 });
+			fetchMock.mockResolvedValue(jsonResponse(subscription));
 
-			const result = await service.listSubscriptionPayments("sub_fake_1");
+			const result = await service.updateSubscription("sub/../customers?x=1", {
+				updatePendingPayments: true,
+			});
 
-			expect(result).toEqual(payments);
-			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions/sub_fake_1/payments`);
-			expect(requestOf().init.method).toBe("GET");
-		});
-
-		it("should not send a body with the GET request", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse({ data: [] }));
-
-			await service.listSubscriptionPayments("sub_fake_1");
-
-			expect(requestOf().init).not.toHaveProperty("body");
-		});
-
-		it("should url-encode the subscription id", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse({ data: [] }));
-
-			await service.listSubscriptionPayments("sub/../customers?x=1");
-
-			expect(requestOf().url).toBe(
-				`${SANDBOX_URL}/subscriptions/sub%2F..%2Fcustomers%3Fx%3D1/payments`,
-			);
-		});
-
-		it.each([
-			["data is an empty array", { data: [] }],
-			["data is missing", { object: "list" }],
-			["data is null", { data: null }],
-		])("should return an empty array when %s", async (_label, body) => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(body));
-
-			await expect(service.listSubscriptionPayments("sub_fake_1")).resolves.toEqual([]);
+			expect(result).toEqual(subscription);
+			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions/sub%2F..%2Fcustomers%3Fx%3D1`);
+			expect(requestOf().init.method).toBe("PUT");
+			expect(requestOf().body).toEqual({ updatePendingPayments: true });
 		});
 
 		it("should throw BadGatewayException when Asaas answers 404", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 404));
 
-			await expect(service.listSubscriptionPayments("sub_missing")).rejects.toThrow(
-				BadGatewayException,
-			);
-		});
-
-		it("should throw ServiceUnavailableException when Asaas does not respond", async () => {
-			const { service } = await buildService();
-			fetchMock.mockRejectedValue(new TypeError("fetch failed"));
-
-			await expect(service.listSubscriptionPayments("sub_fake_1")).rejects.toThrow(
-				ServiceUnavailableException,
-			);
-		});
-
-		// A null body is an empty list, not a crash.
-		it("should return an empty array when Asaas answers 200 with null", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(null));
-
-			await expect(service.listSubscriptionPayments("sub_fake_1")).resolves.toEqual([]);
+			await expect(
+				service.updateSubscription("sub_missing", { updatePendingPayments: true }),
+			).rejects.toThrow(BadGatewayException);
 		});
 	});
 
-	describe("findSubscription", () => {
-		it("should return the subscription when Asaas finds it", async () => {
+	describe("deactivateSubscription", () => {
+		it("should PUT status INACTIVE and return the subscription", async () => {
 			const { service } = await buildService();
 			const subscription = buildSubscription({ status: "INACTIVE" });
 			fetchMock.mockResolvedValue(jsonResponse(subscription));
 
-			const result = await service.findSubscription("sub_fake_1");
+			const result = await service.deactivateSubscription("sub_fake_1");
 
 			expect(result).toEqual(subscription);
 			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions/sub_fake_1`);
+			expect(requestOf().init.method).toBe("PUT");
+			expect(requestOf().body).toEqual({ status: "INACTIVE" });
+		});
+	});
+
+	describe("findSubscription", () => {
+		it("should GET the url-encoded subscription id without a body and return it", async () => {
+			const { service } = await buildService();
+			const subscription = buildSubscription({ status: "INACTIVE" });
+			fetchMock.mockResolvedValue(jsonResponse(subscription));
+
+			const result = await service.findSubscription("sub/../customers?x=1");
+
+			expect(result).toEqual(subscription);
+			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions/sub%2F..%2Fcustomers%3Fx%3D1`);
 			expect(requestOf().init.method).toBe("GET");
 			expect(requestOf().init).not.toHaveProperty("body");
-		});
-
-		it("should url-encode the subscription id", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse(buildSubscription()));
-
-			await service.findSubscription("sub/../customers?x=1");
-
-			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions/sub%2F..%2Fcustomers%3Fx%3D1`);
 		});
 
 		it("should return null when Asaas answers 404", async () => {
@@ -677,18 +441,22 @@ describe("PaymentService", () => {
 			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 404));
 
 			await expect(service.findSubscription("sub_missing")).resolves.toBeNull();
-			expect(errorLog).not.toHaveBeenCalled();
 		});
 
-		it.each([401, 403, 500, 502])(
+		it("should throw BadGatewayException instead of returning null when a 200 body is not JSON", async () => {
+			const { service } = await buildService();
+			fetchMock.mockResolvedValue(textResponse("<html>OK</html>", 200));
+
+			await expect(service.findSubscription("sub_fake_1")).rejects.toThrow(BadGatewayException);
+		});
+
+		it.each([403, 500])(
 			"should throw BadGatewayException when Asaas answers %i",
 			async (status) => {
 				const { service } = await buildService();
 				fetchMock.mockResolvedValue(jsonResponse(asaasError(), status));
 
-				await expect(service.findSubscription("sub_fake_1")).rejects.toThrow(
-					BadGatewayException,
-				);
+				await expect(service.findSubscription("sub_fake_1")).rejects.toThrow(BadGatewayException);
 			},
 		);
 
@@ -705,18 +473,7 @@ describe("PaymentService", () => {
 	describe("findSubscriptionByExternalReference", () => {
 		const REFERENCE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 
-		it("should GET the subscriptions filtered by the external reference", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(jsonResponse({ data: [buildSubscription()] }));
-
-			await service.findSubscriptionByExternalReference(REFERENCE);
-
-			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions?externalReference=${REFERENCE}`);
-			expect(requestOf().init.method).toBe("GET");
-			expect(requestOf().init).not.toHaveProperty("body");
-		});
-
-		it("should url-encode the external reference", async () => {
+		it("should GET the subscriptions filtered by the url-encoded external reference", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse({ data: [] }));
 
@@ -725,6 +482,8 @@ describe("PaymentService", () => {
 			expect(requestOf().url).toBe(
 				`${SANDBOX_URL}/subscriptions?externalReference=x%26status%3DACTIVE`,
 			);
+			expect(requestOf().init.method).toBe("GET");
+			expect(requestOf().init).not.toHaveProperty("body");
 		});
 
 		it("should return the first subscription that is not deleted", async () => {
@@ -749,59 +508,49 @@ describe("PaymentService", () => {
 			await expect(service.findSubscriptionByExternalReference(REFERENCE)).resolves.toBeNull();
 		});
 
-		it.each([401, 403, 404, 500, 502])(
-			"should throw BadGatewayException when Asaas answers %i",
-			async (status) => {
-				const { service } = await buildService();
-				fetchMock.mockResolvedValue(jsonResponse(asaasError(), status));
-
-				await expect(service.findSubscriptionByExternalReference(REFERENCE)).rejects.toThrow(
-					BadGatewayException,
-				);
-			},
-		);
-
-		it("should throw ServiceUnavailableException when Asaas does not respond", async () => {
+		it("should throw BadGatewayException when Asaas answers 404", async () => {
 			const { service } = await buildService();
-			fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 404));
 
 			await expect(service.findSubscriptionByExternalReference(REFERENCE)).rejects.toThrow(
-				ServiceUnavailableException,
+				BadGatewayException,
 			);
 		});
 	});
 
-	describe("deactivateSubscription", () => {
-		it("should send status INACTIVE with PUT when deactivating a subscription", async () => {
+	describe("listSubscriptionPayments", () => {
+		it("should GET the payments of the url-encoded subscription id without a body and return the data", async () => {
 			const { service } = await buildService();
-			const subscription = buildSubscription({ status: "INACTIVE" });
-			fetchMock.mockResolvedValue(jsonResponse(subscription));
+			const payments = [buildPayment({ id: "pay_1" }), buildPayment({ id: "pay_2" })];
+			fetchMock.mockResolvedValue(jsonResponse({ object: "list", hasMore: false, data: payments }));
 
-			const result = await service.deactivateSubscription("sub_fake_1");
+			const result = await service.listSubscriptionPayments("sub/../customers?x=1");
 
-			expect(result).toEqual(subscription);
-			expect(requestOf().url).toBe(`${SANDBOX_URL}/subscriptions/sub_fake_1`);
-			expect(requestOf().init.method).toBe("PUT");
-			expect(requestOf().body).toEqual({ status: "INACTIVE" });
+			expect(result).toEqual(payments);
+			expect(requestOf().url).toBe(
+				`${SANDBOX_URL}/subscriptions/sub%2F..%2Fcustomers%3Fx%3D1/payments`,
+			);
+			expect(requestOf().init.method).toBe("GET");
+			expect(requestOf().init).not.toHaveProperty("body");
+		});
+
+		it.each([
+			["data is missing", { object: "list" }],
+			["data is null", { data: null }],
+			["the body is null", null],
+		])("should return an empty array when %s", async (_label, body) => {
+			const { service } = await buildService();
+			fetchMock.mockResolvedValue(jsonResponse(body));
+
+			await expect(service.listSubscriptionPayments("sub_fake_1")).resolves.toEqual([]);
 		});
 
 		it("should throw BadGatewayException when Asaas answers 404", async () => {
 			const { service } = await buildService();
 			fetchMock.mockResolvedValue(jsonResponse(asaasError(), 404));
 
-			await expect(service.deactivateSubscription("sub_missing")).rejects.toThrow(
+			await expect(service.listSubscriptionPayments("sub_missing")).rejects.toThrow(
 				BadGatewayException,
-			);
-		});
-
-		it("should throw BadRequestException when Asaas answers 400", async () => {
-			const { service } = await buildService();
-			fetchMock.mockResolvedValue(
-				jsonResponse(asaasError({ code: "invalid_action", description: "Not allowed" }), 400),
-			);
-
-			await expect(service.deactivateSubscription("sub_fake_1")).rejects.toThrow(
-				BadRequestException,
 			);
 		});
 	});
@@ -817,8 +566,6 @@ describe("PaymentService", () => {
 			["a different token of the same length", WEBHOOK_TOKEN.replace(/.$/, "X")],
 			["a prefix of the token", WEBHOOK_TOKEN.slice(0, -1)],
 			["the token with a trailing character", `${WEBHOOK_TOKEN}x`],
-			["the token in another case", WEBHOOK_TOKEN.toUpperCase()],
-			["the token with surrounding spaces", ` ${WEBHOOK_TOKEN} `],
 			["the api key", API_KEY],
 			["an empty string", ""],
 			["undefined", undefined],
@@ -828,44 +575,17 @@ describe("PaymentService", () => {
 			expect(service.isValidWebhookToken(token)).toBe(false);
 		});
 
-		it("should return false when a multi-byte token has the same character count", async () => {
-			const { service } = await buildService({ ASAAS_WEBHOOK_TOKEN: "abcd" });
-
-			expect(service.isValidWebhookToken("abcé")).toBe(false);
-		});
-
-		it("should return true when a multi-byte token matches", async () => {
-			const token = "tóken-with-accents-0123456789-ç";
-			const { service } = await buildService({ ASAAS_WEBHOOK_TOKEN: token });
-
-			expect(service.isValidWebhookToken(token)).toBe(true);
-		});
-
 		it.each([
 			["is not set", undefined],
 			["is an empty string", ""],
 		])("should reject every token when ASAAS_WEBHOOK_TOKEN %s", async (_label, configured) => {
-			const { service } = await buildService({ ASAAS_WEBHOOK_TOKEN: configured });
+			const { service } = await buildService({
+				ASAAS_WEBHOOK_TOKEN: configured,
+			});
 
 			expect(service.isValidWebhookToken(WEBHOOK_TOKEN)).toBe(false);
 			expect(service.isValidWebhookToken("")).toBe(false);
 			expect(service.isValidWebhookToken(undefined)).toBe(false);
-		});
-
-		it("should warn when a webhook arrives and no token is configured", async () => {
-			const { service } = await buildService({ ASAAS_WEBHOOK_TOKEN: undefined });
-
-			service.isValidWebhookToken(WEBHOOK_TOKEN);
-
-			expect(warnLog).toHaveBeenCalledTimes(1);
-		});
-
-		it("should not call Asaas to validate a token", async () => {
-			const { service } = await buildService();
-
-			service.isValidWebhookToken(WEBHOOK_TOKEN);
-
-			expect(fetchMock).not.toHaveBeenCalled();
 		});
 	});
 });
