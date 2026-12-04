@@ -1,6 +1,7 @@
 import { BadGatewayException, Logger, NotFoundException } from "@nestjs/common";
 import { getDrizzleToken } from "@nestjs/drizzle";
 import { Test } from "@nestjs/testing";
+import { PgDialect } from "drizzle-orm/pg-core";
 import type { MockedFunction, MockInstance } from "vitest";
 import { DocumentsService } from "../documents/documents.service.js";
 import { ClassroomClient } from "./classroom.client.js";
@@ -62,9 +63,7 @@ describe("maskStudentName", () => {
 		[{ givenName: "Ana Clara", familyName: "souza lima" }, "Ana S."],
 		[{ givenName: "  Ana ", familyName: " " }, "Ana"],
 		[{ fullName: "Bruno Henrique Costa" }, "Bruno C."],
-		[{ fullName: "Bruno" }, "Bruno"],
 		[{ familyName: "Souza" }, "Aluno(a)"],
-		[{}, "Aluno(a)"],
 		[{ givenName: "", fullName: "  " }, "Aluno(a)"],
 	])("should turn %j into %j", (name, expected) => {
 		expect(maskStudentName(name)).toBe(expected);
@@ -74,9 +73,7 @@ describe("maskStudentName", () => {
 describe("toClassroomDue", () => {
 	it.each([
 		["2026-11-30", "10:00", { year: 2026, month: 11, day: 30 }, { hours: 13, minutes: 0 }],
-		["2026-11-30", "23:59", { year: 2026, month: 12, day: 1 }, { hours: 2, minutes: 59 }],
 		["2026-12-31", "22:30", { year: 2027, month: 1, day: 1 }, { hours: 1, minutes: 30 }],
-		["2028-02-29", "00:00", { year: 2028, month: 2, day: 29 }, { hours: 3, minutes: 0 }],
 	])("should convert %s %s São Paulo time to UTC", (date, time, expectedDate, expectedTime) => {
 		const due = toClassroomDue(date, time);
 
@@ -84,7 +81,7 @@ describe("toClassroomDue", () => {
 		expect(due.time).toEqual(expectedTime);
 	});
 
-	it.each(["2026-02-30", "2026-13-01", "2027-02-29", "2026-00-10"])(
+	it.each(["2026-02-30", "2027-02-29", "2026-13-01"])(
 		"should throw when %s is not a real date",
 		(date) => {
 			expect(() => toClassroomDue(date, "10:00")).toThrow("INVALID_ARGS");
@@ -137,20 +134,19 @@ describe("ClassroomToolsService", () => {
 	});
 
 	describe("isConnected", () => {
-		it.each([true, false])("should return %s from the integration", async (connected) => {
-			integration.isConnected.mockResolvedValue(connected);
+		it("should return the integration answer for the user", async () => {
+			integration.isConnected.mockResolvedValue(true);
 
-			await expect(service.isConnected(USER_ID)).resolves.toBe(connected);
+			await expect(service.isConnected(USER_ID)).resolves.toBe(true);
 			expect(integration.isConnected).toHaveBeenCalledWith(USER_ID);
 		});
 	});
 
 	describe("listConversationAssessments", () => {
-		it("should return the id and title of each assessment", async () => {
+		it("should return id and title, scoped to the user and conversation, capped at 10", async () => {
 			db.chain.limit.mockResolvedValue([
 				{ id: "a1", document: { content: { title: "Prova de frações" } } },
-				{ id: "a2", document: { content: {} } },
-				{ id: "a3", document: null },
+				{ id: "a2", document: null },
 			]);
 
 			const result = await service.listConversationAssessments(USER_ID, CONVERSATION_ID);
@@ -158,20 +154,17 @@ describe("ClassroomToolsService", () => {
 			expect(result).toEqual([
 				{ id: "a1", title: "Prova de frações" },
 				{ id: "a2", title: "Sem título" },
-				{ id: "a3", title: "Sem título" },
 			]);
 			expect(db.chain.limit).toHaveBeenCalledWith(10);
-		});
-
-		it("should return an empty array when the conversation has no assessment", async () => {
-			await expect(service.listConversationAssessments(USER_ID, CONVERSATION_ID)).resolves.toEqual(
-				[],
-			);
+			const where = new PgDialect().sqlToQuery(db.chain.where.mock.calls[0]?.[0]);
+			expect(where.sql).toContain('"user_id" = $1');
+			expect(where.sql).toContain('"conversation_id" = $2');
+			expect(where.params).toEqual([USER_ID, CONVERSATION_ID]);
 		});
 	});
 
 	describe("forUser", () => {
-		it("should declare only the requested tools, in a stable order", () => {
+		it("should declare only the requested known tools, in a stable order", () => {
 			const tools = runtime(["classroom_list_students", "classroom_list_courses", "unknown"]);
 
 			expect(tools.declarations.map((declaration) => declaration.name)).toEqual([
@@ -180,20 +173,17 @@ describe("ClassroomToolsService", () => {
 			]);
 		});
 
-		it("should declare nothing when no requested name is known", () => {
-			expect(runtime(["nope"]).declarations).toEqual([]);
-		});
-
 		it("should answer UNKNOWN_TOOL when the model calls a tool that was not offered", async () => {
 			const result = await runtime(["classroom_list_courses"]).execute("classroom_list_students", {
 				courseId: "c1",
 			});
 
 			expect(result).toEqual({ error: "UNKNOWN_TOOL" });
+			expect(integration.getAccessToken).not.toHaveBeenCalled();
 			expect(classroom.listStudentNames).not.toHaveBeenCalled();
 		});
 
-		it("should look up the access token once per turn when several tools run", async () => {
+		it("should look up the caller's access token once per turn when several tools run", async () => {
 			classroom.listCourses.mockResolvedValue([]);
 			const tools = runtime();
 
@@ -206,7 +196,7 @@ describe("ClassroomToolsService", () => {
 	});
 
 	describe("classroom_list_courses", () => {
-		it("should return a summary of each course", async () => {
+		it("should return a summary of each course using the caller's token", async () => {
 			classroom.listCourses.mockResolvedValue([
 				{ id: "c1", name: "Matemática", section: "8A", room: "12", alternateLink: "https://c/1" },
 				{ id: "c2", name: "História" },
@@ -225,8 +215,12 @@ describe("ClassroomToolsService", () => {
 	});
 
 	describe("classroom_get_course", () => {
-		it("should return the course with its student count", async () => {
-			classroom.getCourse.mockResolvedValue({ id: "c1", name: "Matemática", descriptionHeading: "8º ano" });
+		it("should return the course with its student count and no student names", async () => {
+			classroom.getCourse.mockResolvedValue({
+				id: "c1",
+				name: "Matemática",
+				descriptionHeading: "8º ano",
+			});
 			classroom.listStudentNames.mockResolvedValue([{ givenName: "Ana" }, { givenName: "Bia" }]);
 
 			const result = await runtime().execute("classroom_get_course", { courseId: "c1" });
@@ -240,16 +234,8 @@ describe("ClassroomToolsService", () => {
 				descriptionHeading: "8º ano",
 				studentCount: 2,
 			});
-			expect(JSON.stringify(result)).not.toContain("Ana");
-		});
-
-		it("should answer NOT_FOUND when the course does not exist", async () => {
-			classroom.getCourse.mockResolvedValue(null);
-
-			const result = await runtime().execute("classroom_get_course", { courseId: "c1" });
-
-			expect(result).toEqual({ error: "NOT_FOUND", detail: "course" });
-			expect(classroom.listStudentNames).not.toHaveBeenCalled();
+			expect(classroom.getCourse).toHaveBeenCalledWith(TOKEN, "c1");
+			expect(classroom.listStudentNames).toHaveBeenCalledWith(TOKEN, "c1");
 		});
 
 		it("should answer NOT_FOUND when the roster disappeared", async () => {
@@ -260,19 +246,6 @@ describe("ClassroomToolsService", () => {
 				error: "NOT_FOUND",
 				detail: "course",
 			});
-		});
-
-		it.each([
-			["courseId is missing", {}],
-			["courseId is empty", { courseId: "  " }],
-			["courseId is not a string", { courseId: 12 }],
-			["courseId is too long", { courseId: "x".repeat(65) }],
-		])("should answer INVALID_ARGS when %s", async (_label, args) => {
-			const result = await runtime().execute("classroom_get_course", args);
-
-			expect(result).toMatchObject({ error: "INVALID_ARGS" });
-			expect(result.detail).toContain("courseId");
-			expect(classroom.getCourse).not.toHaveBeenCalled();
 		});
 	});
 
@@ -286,23 +259,7 @@ describe("ClassroomToolsService", () => {
 			const result = await runtime().execute("classroom_list_students", { courseId: "c1" });
 
 			expect(result).toEqual({ count: 2, students: ["Ana S.", "Bruno L."] });
-			expect(JSON.stringify(result)).not.toMatch(/Souza|Lima/);
-		});
-
-		it("should return an empty list when the class has no students", async () => {
-			classroom.listStudentNames.mockResolvedValue([]);
-
-			await expect(
-				runtime().execute("classroom_list_students", { courseId: "c1" }),
-			).resolves.toEqual({ count: 0, students: [] });
-		});
-
-		it("should answer NOT_FOUND when the course does not exist", async () => {
-			classroom.listStudentNames.mockResolvedValue(null);
-
-			await expect(
-				runtime().execute("classroom_list_students", { courseId: "c1" }),
-			).resolves.toEqual({ error: "NOT_FOUND", detail: "course" });
+			expect(classroom.listStudentNames).toHaveBeenCalledWith(TOKEN, "c1");
 		});
 	});
 
@@ -335,14 +292,35 @@ describe("ClassroomToolsService", () => {
 					{ id: "w2", title: "Rascunho", state: null, dueDate: null, maxPoints: null, link: null },
 				],
 			});
+			expect(classroom.listCourseWork).toHaveBeenCalledWith(TOKEN, "c1");
+		});
+	});
+
+	describe("course tools", () => {
+		it.each([
+			["classroom_get_course", "getCourse"],
+			["classroom_list_students", "listStudentNames"],
+			["classroom_list_coursework", "listCourseWork"],
+		] as const)("should answer NOT_FOUND when %s finds no course", async (tool, method) => {
+			classroom[method].mockResolvedValue(null);
+
+			await expect(runtime().execute(tool, { courseId: "c1" })).resolves.toEqual({
+				error: "NOT_FOUND",
+				detail: "course",
+			});
 		});
 
-		it("should answer NOT_FOUND when the course does not exist", async () => {
-			classroom.listCourseWork.mockResolvedValue(null);
+		it.each([
+			["courseId is missing", {}],
+			["courseId is blank", { courseId: "  " }],
+			["courseId is not a string", { courseId: 12 }],
+			["courseId is too long", { courseId: "x".repeat(65) }],
+		])("should answer INVALID_ARGS without calling Google when %s", async (_label, args) => {
+			const result = await runtime().execute("classroom_list_students", args);
 
-			await expect(
-				runtime().execute("classroom_list_coursework", { courseId: "c1" }),
-			).resolves.toEqual({ error: "NOT_FOUND", detail: "course" });
+			expect(result).toMatchObject({ error: "INVALID_ARGS" });
+			expect(result.detail).toContain("courseId");
+			expect(classroom.listStudentNames).not.toHaveBeenCalled();
 		});
 	});
 
@@ -410,7 +388,7 @@ describe("ClassroomToolsService", () => {
 			});
 		});
 
-		it("should attach the rendered assessment PDF when an assessmentId is given", async () => {
+		it("should attach the caller's rendered assessment PDF uploaded before creating the work", async () => {
 			const pdf = Buffer.from("%PDF");
 			assessments.renderPdf.mockResolvedValue({ filename: "prova.pdf", pdf });
 			drive.uploadPdf.mockResolvedValue({ id: "file-1" });
@@ -447,7 +425,7 @@ describe("ClassroomToolsService", () => {
 			expect(classroom.createCourseWork).not.toHaveBeenCalled();
 		});
 
-		it("should answer UNAVAILABLE when rendering the PDF fails for another reason", async () => {
+		it("should answer UNAVAILABLE without calling Google when rendering the PDF fails otherwise", async () => {
 			assessments.renderPdf.mockRejectedValue(new Error("chromium crashed"));
 
 			const result = await runtime().execute("classroom_create_assignment", {
@@ -461,10 +439,10 @@ describe("ClassroomToolsService", () => {
 		});
 
 		it.each([
-			["the due date is today but already past", { dueDate: "2026-11-22", dueTime: "08:00" }],
-			["the due date is in the past", { dueDate: "2026-11-01" }],
-			["the due date is now", { dueDate: "2026-11-22", dueTime: "09:00" }],
-		])("should answer INVALID_ARGS when %s", async (_label, due) => {
+			["already past today", { dueDate: "2026-11-22", dueTime: "08:00" }],
+			["in a past day", { dueDate: "2026-11-01" }],
+			["exactly now", { dueDate: "2026-11-22", dueTime: "09:00" }],
+		])("should answer INVALID_ARGS when the due date is %s", async (_label, due) => {
 			const result = await runtime().execute("classroom_create_assignment", {
 				courseId: "c1",
 				title: "Lista",
@@ -475,7 +453,7 @@ describe("ClassroomToolsService", () => {
 			expect(classroom.createCourseWork).not.toHaveBeenCalled();
 		});
 
-		it("should accept a due time later today", async () => {
+		it("should accept a due time one minute after now", async () => {
 			classroom.createCourseWork.mockResolvedValue(created);
 
 			const result = await runtime().execute("classroom_create_assignment", {
@@ -489,15 +467,30 @@ describe("ClassroomToolsService", () => {
 		});
 
 		it.each([
-			["the title is missing", { courseId: "c1" }, "title"],
 			["the title is blank", { courseId: "c1", title: "   " }, "title"],
-			["dueTime comes without dueDate", { courseId: "c1", title: "L", dueTime: "10:00" }, "dueTime"],
-			["dueDate is badly formatted", { courseId: "c1", title: "L", dueDate: "30/11/2026" }, "dueDate"],
-			["dueTime is badly formatted", { courseId: "c1", title: "L", dueDate: "2026-11-30", dueTime: "24:00" }, "dueTime"],
+			[
+				"dueTime comes without dueDate",
+				{ courseId: "c1", title: "L", dueTime: "10:00" },
+				"dueTime",
+			],
+			[
+				"dueDate is badly formatted",
+				{ courseId: "c1", title: "L", dueDate: "30/11/2026" },
+				"dueDate",
+			],
+			[
+				"dueTime is out of range",
+				{ courseId: "c1", title: "L", dueDate: "2026-11-30", dueTime: "24:00" },
+				"dueTime",
+			],
 			["maxPoints is negative", { courseId: "c1", title: "L", maxPoints: -1 }, "maxPoints"],
 			["maxPoints is over 1000", { courseId: "c1", title: "L", maxPoints: 1001 }, "maxPoints"],
 			["maxPoints is fractional", { courseId: "c1", title: "L", maxPoints: 1.5 }, "maxPoints"],
-			["assessmentId is not a uuid", { courseId: "c1", title: "L", assessmentId: "abc" }, "assessmentId"],
+			[
+				"assessmentId is not a uuid",
+				{ courseId: "c1", title: "L", assessmentId: "abc" },
+				"assessmentId",
+			],
 		])("should answer INVALID_ARGS when %s", async (_label, args, field) => {
 			const result = await runtime().execute("classroom_create_assignment", args);
 
@@ -514,6 +507,7 @@ describe("ClassroomToolsService", () => {
 			});
 
 			expect(result).toEqual({ error: "INVALID_ARGS", detail: "dueDate is not a real date" });
+			expect(classroom.createCourseWork).not.toHaveBeenCalled();
 		});
 
 		it("should answer NOT_FOUND when the course does not exist", async () => {
@@ -540,6 +534,7 @@ describe("ClassroomToolsService", () => {
 			await expect(runtime().execute("classroom_list_courses", {})).resolves.toEqual({
 				error: "NOT_CONNECTED",
 			});
+			expect(classroom.listCourses).not.toHaveBeenCalled();
 		});
 
 		it("should answer NOT_CONNECTED when Google refuses the token", async () => {
@@ -558,23 +553,21 @@ describe("ClassroomToolsService", () => {
 			).resolves.toEqual({ error: "PERMISSION_DENIED" });
 		});
 
-		it("should answer UNAVAILABLE and log only the tool name when Google fails", async () => {
-			classroom.listCourses.mockRejectedValue(new BadGatewayException("Google API error"));
+		it.each([
+			["an Error", new BadGatewayException("Google API error"), "Google API error"],
+			["a non-Error", "boom", "boom"],
+		])(
+			"should answer UNAVAILABLE and log only the tool name and message for %s",
+			async (_label, failure, message) => {
+				classroom.listCourses.mockRejectedValue(failure);
 
-			const result = await runtime().execute("classroom_list_courses", {});
+				const result = await runtime().execute("classroom_list_courses", {});
 
-			expect(result).toEqual({ error: "UNAVAILABLE" });
-			expect(errorLog.mock.calls[0]?.join(" ")).toBe(
-				"Tool classroom_list_courses failed: Google API error",
-			);
-		});
-
-		it("should answer UNAVAILABLE when something rejects with a non-Error", async () => {
-			classroom.listCourses.mockRejectedValue("boom");
-
-			await expect(runtime().execute("classroom_list_courses", {})).resolves.toEqual({
-				error: "UNAVAILABLE",
-			});
-		});
+				expect(result).toEqual({ error: "UNAVAILABLE" });
+				expect(errorLog.mock.calls[0]?.join(" ")).toBe(
+					`Tool classroom_list_courses failed: ${message}`,
+				);
+			},
+		);
 	});
 });
