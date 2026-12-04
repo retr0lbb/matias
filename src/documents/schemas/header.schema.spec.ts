@@ -1,4 +1,9 @@
-import { MAX_LOGO_LENGTH, headerSchema } from './header.schema.js';
+import {
+  MAX_EXTRA_FIELDS,
+  MAX_LOGO_LENGTH,
+  aiHeaderSchema,
+  headerSchema,
+} from './header.schema.js';
 
 const PNG_LOGO = 'data:image/png;base64,iVBORw0KGgo=';
 
@@ -8,17 +13,6 @@ describe('headerSchema', () => {
 
     expect(result).toEqual({
       fields: { studentName: true, date: true, className: true, score: true },
-    });
-  });
-
-  it('should default the other fields when only some are configured', () => {
-    const result = headerSchema.parse({ fields: { score: false } });
-
-    expect(result.fields).toEqual({
-      studentName: true,
-      date: true,
-      className: true,
-      score: false,
     });
   });
 
@@ -75,9 +69,77 @@ describe('headerSchema', () => {
     },
   );
 
+  it('should keep a false toggle and default the other fields when only one is configured', () => {
+    const result = headerSchema.parse({ fields: { score: false } });
+
+    expect(result.fields).toEqual({
+      studentName: true,
+      date: true,
+      className: true,
+      score: false,
+    });
+  });
+
+  it('should default every student toggle when fields is an empty object', () => {
+    const result = headerSchema.parse({ fields: {} });
+
+    expect(result.fields).toEqual({
+      studentName: true,
+      date: true,
+      className: true,
+      score: true,
+    });
+  });
+
   it('should reject a field toggle when it is not a boolean', () => {
     const result = headerSchema.safeParse({ fields: { date: 'no' } });
 
     expect(result.success).toBe(false);
+  });
+
+  describe('extra', () => {
+    const entry = { label: 'Carga horária', value: '60 h' };
+
+    it('should accept up to the maximum number of extra fields', () => {
+      const extra = Array.from({ length: MAX_EXTRA_FIELDS }, () => entry);
+
+      const result = headerSchema.parse({ extra });
+
+      expect(result.extra).toEqual(extra);
+    });
+
+    it.each([
+      [
+        'more than the maximum number of entries',
+        Array.from({ length: MAX_EXTRA_FIELDS + 1 }, () => entry),
+      ],
+      ['an empty label', [{ ...entry, label: '' }]],
+      ['a label over 40 characters', [{ ...entry, label: 'a'.repeat(41) }]],
+      ['an empty value', [{ ...entry, value: '' }]],
+      ['a value over 100 characters', [{ ...entry, value: 'a'.repeat(101) }]],
+    ])('should reject extra when it has %s', (_name, extra) => {
+      const result = headerSchema.safeParse({ extra });
+
+      expect(result.success).toBe(false);
+    });
+  });
+
+  it('should reject a header text when it is over 200 characters', () => {
+    const result = headerSchema.safeParse({ subject: 'a'.repeat(201) });
+
+    expect(result.success).toBe(false);
+  });
+});
+
+describe('aiHeaderSchema', () => {
+  it('should drop the logo, extra and fields when the AI sends them', () => {
+    const result = aiHeaderSchema.parse({
+      subject: 'Biologia',
+      logo: PNG_LOGO,
+      extra: [{ label: 'a', value: 'b' }],
+      fields: { score: false },
+    });
+
+    expect(result).toEqual({ subject: 'Biologia' });
   });
 });

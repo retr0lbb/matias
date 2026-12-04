@@ -50,6 +50,7 @@ describe('themeSchema', () => {
     ['a named color', { accentColor: 'red' }],
     ['a short hex color', { accentColor: '#fff' }],
     ['a color carrying CSS', { accentColor: '#ffffff; background: url(x)' }],
+    ['a color with a prefix before the hash', { accentColor: 'red#ffffff' }],
     ['a margin below the minimum', { marginsMm: { top: 4.9 } }],
     ['a margin above the maximum', { marginsMm: { left: 40.1 } }],
     ['an unknown paper size', { paperSize: 'A3' }],

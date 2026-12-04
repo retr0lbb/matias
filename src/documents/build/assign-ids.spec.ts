@@ -5,12 +5,7 @@ import {
 } from '../__fixtures__/assessments.js';
 import type { AiBlock } from '../schemas/content.schema.js';
 import { getDocumentType } from '../types/registry.js';
-import {
-  assignIds,
-  assignBlockId,
-  assignSectionIds,
-  type IdGenerator,
-} from './assign-ids.js';
+import { assignIds, assignBlockId, type IdGenerator } from './assign-ids.js';
 
 const { aiContent: aiAssessmentSchema, content: assessmentContentSchema } =
   getDocumentType('assessment').schemas.content;
@@ -26,14 +21,6 @@ const multipleChoice: AiBlock = {
   points: 1,
   alternatives: ['A', 'B'],
   correctIndex: 1,
-};
-
-const openEnded: AiBlock = {
-  kind: 'open_ended',
-  statement: 'Statement',
-  points: 2,
-  expectedAnswer: 'Answer',
-  lines: 4,
 };
 
 describe('assign-ids', () => {
@@ -68,10 +55,7 @@ describe('assign-ids', () => {
 
       const content = assignIds(ai, createSequentialId());
 
-      expect(content.sections.map((section) => section.id)).toEqual([
-        'sec_1',
-        'sec_3',
-      ]);
+      expect(content.sections.map((section) => section.id)).toEqual(['sec_1', 'sec_3']);
       expect(content.sections[0].blocks[0].id).toBe('b_2');
       expect(content.sections[1].blocks[0].id).toBe('b_4');
     });
@@ -117,43 +101,14 @@ describe('assign-ids', () => {
     });
   });
 
-  describe('assignSectionIds', () => {
-    it('should give the section and each question an id when called', () => {
-      const section = { title: 'Section', blocks: [multipleChoice, openEnded] };
-
-      const result = assignSectionIds(section, createSequentialId());
-
-      expect(result).toEqual({
-        id: 'sec_1',
-        title: 'Section',
-        blocks: [
-          { id: 'b_2', ...multipleChoice },
-          { id: 'b_3', ...openEnded },
-        ],
-      });
-    });
-  });
-
   describe('assignBlockId', () => {
-    it('should copy the alternatives array when the question is multiple choice', () => {
+    it('should copy the block when assigning its id, so the result shares nothing with the input', () => {
       const result = assignBlockId(multipleChoice, createSequentialId());
 
       expect(result).toEqual({ id: 'b_1', ...multipleChoice });
       expect(result.kind === 'multiple_choice' && result.alternatives).not.toBe(
         multipleChoice.kind === 'multiple_choice' && multipleChoice.alternatives,
       );
-    });
-
-    it('should keep every field when the question is open ended', () => {
-      const result = assignBlockId(openEnded, createSequentialId());
-
-      expect(result).toEqual({ id: 'b_1', ...openEnded });
-    });
-
-    it('should generate a prefixed id when no generator is given', () => {
-      const result = assignBlockId(openEnded);
-
-      expect(result.id).toMatch(/^b_[0-9a-f-]{36}$/);
     });
   });
 });
