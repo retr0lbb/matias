@@ -17,7 +17,7 @@ import { promoCodesTable } from "../db/schemas/promo-codes.js";
 import { subscriptionTable } from "../db/schemas/subscriptions.js";
 import { userTable } from "../db/schemas/user.js";
 import type { AsaasCustomer } from "../payment/dto/asaas-customer.dto.js";
-import type { AsaasPayment,AsaasSubscription } from "../payment/dto/asaas-subscription.dto.js";
+import type { AsaasPayment, AsaasSubscription } from "../payment/dto/asaas-subscription.dto.js";
 import { PaymentService } from "../payment/payment.service.js";
 import {
 	CLEANUP_STATUS_ENUM,
@@ -42,12 +42,12 @@ import {
 	createDbMock,
 	createLifecycleMock,
 	createPaymentServiceMock,
-	reservationCutoffOf,
 	type DbMock,
 	NOW,
 	type PaymentServiceMock,
-	type PromoRow,
 	PROMO_ID,
+	type PromoRow,
+	reservationCutoffOf,
 	SUBSCRIPTION_ID,
 	USER_ID,
 	whereParams,
@@ -281,7 +281,11 @@ describe("SubscriptionService", () => {
 			it.each<[string, Partial<PromoRow>, number]>([
 				["ends exactly now", { endsAt: new Date(NOW) }, 2691],
 				["starts exactly now", { startsAt: new Date(NOW) }, 2691],
-				["leaves the price exactly at the minimum charge", { discountType: "FIXED", discountValue: 2490 }, 500],
+				[
+					"leaves the price exactly at the minimum charge",
+					{ discountType: "FIXED", discountValue: 2490 },
+					500,
+				],
 			])("should accept the code when it %s", async (_label, overrides, expectedPrice) => {
 				arrangeHappyPath();
 				arrangePromo(overrides);
@@ -1049,7 +1053,10 @@ describe("SubscriptionService", () => {
 
 	describe("listPlans", () => {
 		it.each([
-			{ label: "the active plans", plans: [buildPlan(), buildPlan({ id: PROMO_ID, name: "Free" })] },
+			{
+				label: "the active plans",
+				plans: [buildPlan(), buildPlan({ id: PROMO_ID, name: "Free" })],
+			},
 			{ label: "an empty array", plans: [] },
 		])("should return $label when the query resolves with them", async ({ plans }) => {
 			db.on("select", planTable).mockResolvedValue(plans);
