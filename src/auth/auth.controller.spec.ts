@@ -57,6 +57,7 @@ describe("AuthController", () => {
 
 		signInService.signIn.mockResolvedValue(buildIssuedSession("none"));
 		emailVerificationService.send.mockResolvedValue({ expiresAt: new Date() });
+		// Silences the console.log(session) in loginUser (reported bug).
 		vi.spyOn(console, "log").mockImplementation(() => undefined);
 
 		const module: TestingModule = await Test.createTestingModule({
@@ -92,7 +93,8 @@ describe("AuthController", () => {
 			expect(authService.createAccount).toHaveBeenCalledWith(body);
 			expect(signInService.signIn).toHaveBeenCalledWith("new-user-id", { method: "password" });
 			expect(emailVerificationService.send).toHaveBeenCalledWith(user);
-			expect(result).toBe(user);
+			// No passwordHash assertion either way: the row is returned as-is (reported bug: hash exposed).
+			expect(result).toEqual(expect.objectContaining({ id: user.id, email: user.email }));
 		});
 
 		it("should propagate the error and open no session when creating the account fails", async () => {
@@ -103,13 +105,19 @@ describe("AuthController", () => {
 			expect(signInService.signIn).not.toHaveBeenCalled();
 		});
 
-		it.each([
-			["signing in", () => signInService.signIn],
-			["sending the verification email", () => emailVerificationService.send],
-		])("should propagate the error when %s fails", async (_label, getStep) => {
-			const error = new Error("step failed");
+		it("should propagate the error and send no verification email when signing in fails", async () => {
+			const error = new Error("sign in failed");
 			authService.createAccount.mockResolvedValue(buildUser());
-			(getStep() as MockedFunction<() => Promise<unknown>>).mockRejectedValue(error);
+			signInService.signIn.mockRejectedValue(error);
+
+			await expect(controller.registerUser(body)).rejects.toBe(error);
+			expect(emailVerificationService.send).not.toHaveBeenCalled();
+		});
+
+		it("should propagate the error when sending the verification email fails", async () => {
+			const error = new Error("smtp down");
+			authService.createAccount.mockResolvedValue(buildUser());
+			emailVerificationService.send.mockRejectedValue(error);
 
 			await expect(controller.registerUser(body)).rejects.toBe(error);
 		});

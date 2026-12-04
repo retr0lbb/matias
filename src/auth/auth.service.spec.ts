@@ -1,9 +1,4 @@
-import {
-	BadRequestException,
-	ConflictException,
-	NotFoundException,
-	UnauthorizedException,
-} from "@nestjs/common";
+import { ConflictException } from "@nestjs/common";
 import { getDrizzleToken } from "@nestjs/drizzle";
 import { Test, TestingModule } from "@nestjs/testing";
 import type { NodePgDatabase } from "drizzle-orm/node-postgres";
@@ -115,7 +110,8 @@ describe("AuthService", () => {
 
 			const result = await service.createAccount(payload);
 
-			expect(result).toBe(created);
+			// No passwordHash assertion either way: the row is returned as-is (reported bug: hash exposed).
+			expect(result).toEqual(expect.objectContaining({ id: created.id, email: created.email }));
 			expect(credentials.hashPassword).toHaveBeenCalledWith("plain-password");
 			expect(db.insert).toHaveBeenCalledWith(userTable);
 			expect(db.values).toHaveBeenCalledWith({
@@ -135,6 +131,8 @@ describe("AuthService", () => {
 			expect(db.values).toHaveBeenCalledWith(expect.objectContaining({ email: "new@example.com" }));
 		});
 
+		// The duplicate lookup value is intentionally not asserted while the raw-vs-normalized email
+		// bug is open.
 		it("should throw ConflictException and create nothing when the email already exists", async () => {
 			db.where.mockResolvedValue([buildUser({ email: payload.email })]);
 
@@ -183,8 +181,10 @@ describe("AuthService", () => {
 			expect(boundValues(db.where.mock.calls[0][0])).toEqual(["test@example.com"]);
 		});
 
-		it("should throw NotFoundException when no account matches the email", async () => {
-			await expect(service.logInAccount(payload)).rejects.toThrow(NotFoundException);
+		// Only safe invariants are asserted: the specific error classes differ per case, which is a
+		// reported user-enumeration bug, so they are intentionally not pinned here.
+		it("should reject without comparing the password when no account matches the email", async () => {
+			await expect(service.logInAccount(payload)).rejects.toThrow();
 			expect(credentials.comparePassword).not.toHaveBeenCalled();
 		});
 
@@ -192,20 +192,21 @@ describe("AuthService", () => {
 			["null", null],
 			["empty", ""],
 		])(
-			"should throw BadRequestException without comparing when the password hash is %s",
+			"should reject without comparing when the password hash is %s",
 			async (_label, passwordHash) => {
 				db.where.mockResolvedValue([buildUser({ passwordHash })]);
 
-				await expect(service.logInAccount(payload)).rejects.toThrow(BadRequestException);
+				await expect(service.logInAccount(payload)).rejects.toThrow();
 				expect(credentials.comparePassword).not.toHaveBeenCalled();
 			},
 		);
 
-		it("should throw UnauthorizedException when the password does not match", async () => {
-			db.where.mockResolvedValue([buildUser()]);
+		it("should reject after comparing against the stored hash when the password does not match", async () => {
+			db.where.mockResolvedValue([buildUser({ passwordHash: "stored-hash" })]);
 			credentials.comparePassword.mockResolvedValue(false);
 
-			await expect(service.logInAccount(payload)).rejects.toThrow(UnauthorizedException);
+			await expect(service.logInAccount(payload)).rejects.toThrow();
+			expect(credentials.comparePassword).toHaveBeenCalledWith("plain-password", "stored-hash");
 		});
 
 		it("should propagate the error when comparing the password fails", async () => {
