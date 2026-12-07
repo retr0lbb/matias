@@ -1,0 +1,89 @@
+name: Publish
+
+# Constroi e publica no GHCR as DUAS imagens do backend, com a mesma tag
+# (SHA curto do commit), quando algo entra no branch `deploy`:
+#   - matias-backend  (target final do Dockerfile)
+#   - matias-migrate  (target `migrate`, roda o drizzle-kit migrate)
+# O branch `deploy` e protegido: so chega codigo aqui depois do CI verde.
+on:
+  push:
+    branches: [deploy]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write # necessario para o GITHUB_TOKEN publicar no GHCR
+
+jobs:
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # O GHCR exige nome em minusculas. A tag e o SHA curto (7 caracteres),
+      # a mesma que o deploy.sh recebe: ./deploy.sh deploy backend <tag>
+      - name: Define nomes e tag
+        id: meta
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          {
+            echo "backend=ghcr.io/${owner}/matias-backend"
+            echo "migrate=ghcr.io/${owner}/matias-migrate"
+            echo "tag=${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+
+      # Actions de terceiros fixadas por SHA de commit (tag em comentario).
+      # Dependabot (package-ecosystem: github-actions) atualiza os dois.
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Migrate primeiro: se o build dele falhar, nao publicamos so o backend.
+      - name: Build e push (matias-migrate)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: migrate
+          push: true
+          tags: ${{ steps.meta.outputs.migrate }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=migrate
+          cache-to: type=gha,mode=max,scope=migrate
+
+      - name: Build e push (matias-backend)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.backend }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Resumo
+        env:
+          BACKEND: ${{ steps.meta.outputs.backend }}
+          MIGRATE: ${{ steps.meta.outputs.migrate }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          {
+            echo "### Imagens publicadas"
+            echo "\`${BACKEND}:${TAG}\`"
+            echo "\`${MIGRATE}:${TAG}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
