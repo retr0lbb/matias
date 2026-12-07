@@ -87,3 +87,52 @@ jobs:
             echo "\`${BACKEND}:${TAG}\`"
             echo "\`${MIGRATE}:${TAG}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: deploy
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Ambiente "production": guarda os segredos do SSH e pode restringir o branch.
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Prepara o SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # O sshd da VPS so executa o ci-entry.sh, que so aceita "deploy|rollback|status".
+      # Codigo 4 = outro deploy em andamento (o outro repo pode estar deployando): tenta de novo.
+      - name: Deploy na VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          rc=0
+          for attempt in 1 2 3 4 5; do
+            rc=0
+            ssh -i ~/.ssh/deploy_key \
+              -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o ConnectTimeout=15 -o ServerAliveInterval=15 \
+              "${VPS_USER}@${VPS_HOST}" "deploy backend ${TAG}" || rc=$?
+            if [ "$rc" -ne 4 ]; then break; fi
+            echo "::warning::outro deploy em andamento; tentativa ${attempt}/5, aguardando 30s"
+            sleep 30
+          done
+          case "$rc" in
+            0) echo "deploy concluido" ;;
+            2) echo "::error::O deploy falhou DEPOIS da troca e voltou sozinho para a versao anterior"; exit 1 ;;
+            5) echo "::error::O deploy falhou e NAO voltou sozinho: intervencao manual na VPS"; exit 1 ;;
+            *) echo "::error::deploy falhou (codigo ${rc})"; exit 1 ;;
+          esac
