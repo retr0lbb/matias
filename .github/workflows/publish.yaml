@@ -1,14 +1,14 @@
 name: Publish
 
-# Constroi e publica no GHCR as DUAS imagens do backend, com a mesma tag
-# (SHA curto do commit), quando algo entra no branch `deploy`:
+# Publica no GHCR as DUAS imagens do backend e faz o deploy na VPS quando uma
+# Release e PUBLICADA no GitHub (rascunho nao dispara):
 #   - matias-backend  (target final do Dockerfile)
 #   - matias-migrate  (target `migrate`, roda o drizzle-kit migrate)
-# O branch `deploy` e protegido: so chega codigo aqui depois do CI verde.
+# Cada imagem recebe duas tags: o nome da release (ex.: v1) e o SHA curto.
+# O deploy usa o nome da release, que e o que aparece no `deploy.sh status`.
 on:
-  push:
-    branches: [deploy]
-  workflow_dispatch:
+  release:
+    types: [published]
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -26,22 +26,41 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
+      # Historico completo: a validacao abaixo compara o commit com o branch deploy.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # O GHCR exige nome em minusculas. A tag e o SHA curto (7 caracteres),
-      # a mesma que o deploy.sh recebe: ./deploy.sh deploy backend <tag>
-      - name: Define nomes e tag
+      # 1) O nome precisa servir de tag Docker e passar no ci-entry.sh da VPS.
+      # 2) So vai para producao um commit que esta no branch deploy (passou
+      #    por PR e testes). Release apontando para outro branch e recusada.
+      - name: Valida a release
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Nome invalido: '$TAG'. Use letras, numeros, ponto, hifen ou _ (sem espaco nem acento)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/deploy; then
+            echo "::error::A release precisa apontar para um commit do branch deploy"
+            exit 1
+          fi
+
+      - name: Define nomes e tags
         id: meta
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           {
             echo "backend=ghcr.io/${owner}/matias-backend"
             echo "migrate=ghcr.io/${owner}/matias-migrate"
-            echo "tag=${GITHUB_SHA::7}"
+            echo "tag=${TAG}"
+            echo "sha=${GITHUB_SHA::7}"
           } >> "$GITHUB_OUTPUT"
 
-      # Actions de terceiros fixadas por SHA de commit (tag em comentario).
-      # Dependabot (package-ecosystem: github-actions) atualiza os dois.
+      # Actions de terceiros fixadas por SHA de commit (versao no comentario).
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -57,7 +76,9 @@ jobs:
           context: .
           target: migrate
           push: true
-          tags: ${{ steps.meta.outputs.migrate }}:${{ steps.meta.outputs.tag }}
+          tags: |
+            ${{ steps.meta.outputs.migrate }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.migrate }}:${{ steps.meta.outputs.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -69,7 +90,9 @@ jobs:
         with:
           context: .
           push: true
-          tags: ${{ steps.meta.outputs.backend }}:${{ steps.meta.outputs.tag }}
+          tags: |
+            ${{ steps.meta.outputs.backend }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.backend }}:${{ steps.meta.outputs.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -81,11 +104,12 @@ jobs:
           BACKEND: ${{ steps.meta.outputs.backend }}
           MIGRATE: ${{ steps.meta.outputs.migrate }}
           TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
         run: |
           {
             echo "### Imagens publicadas"
-            echo "\`${BACKEND}:${TAG}\`"
-            echo "\`${MIGRATE}:${TAG}\`"
+            echo "\`${BACKEND}:${TAG}\` (= \`:${SHA}\`)"
+            echo "\`${MIGRATE}:${TAG}\` (= \`:${SHA}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
@@ -93,7 +117,8 @@ jobs:
     needs: image
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Ambiente "production": guarda os segredos do SSH e pode restringir o branch.
+    # Ambiente "production": guarda os segredos do SSH. Ele precisa liberar
+    # tags (regra de tag "*"), porque uma release roda a partir de uma tag.
     environment: production
     concurrency:
       group: deploy-production
