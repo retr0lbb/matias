@@ -165,8 +165,13 @@ function splitOversizedUnit(unit: string, maxTokens: number): string[] {
     }
 
     let cut = Math.max(1, Math.floor((remaining.length * maxTokens) / tokens));
+    // Prefer a line break so table rows and slide lines stay whole. Ignore one
+    // too close to the start, which would leave a tiny piece.
+    const lastNewline = remaining.lastIndexOf("\n", cut);
     const lastSpace = remaining.lastIndexOf(" ", cut);
-    if (lastSpace > 0) {
+    if (lastNewline > cut / 2) {
+      cut = lastNewline;
+    } else if (lastSpace > 0) {
       cut = lastSpace;
     }
 
