@@ -1,5 +1,6 @@
 import ExcelJS from "exceljs";
 import { MAX_TABLE_ROWS, formatTable } from "./table-text.js";
+import { assertZipWithinLimits } from "./zip-limits.js";
 
 function cellText(cell: ExcelJS.Cell): string {
   const value = cell.value;
@@ -25,6 +26,8 @@ function cellText(cell: ExcelJS.Cell): string {
 }
 
 export async function extractXlsxText(path: string): Promise<string> {
+  await assertZipWithinLimits(path);
+
   const workbook = new ExcelJS.Workbook();
   await workbook.xlsx.readFile(path);
 

@@ -4,6 +4,12 @@ import { join } from "node:path";
 import ExcelJS from "exceljs";
 import { MAX_TABLE_ROWS } from "./table-text.js";
 import { extractXlsxText } from "./xlsx.extractor.js";
+import * as zipLimits from "./zip-limits.js";
+
+vi.mock("./zip-limits.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./zip-limits.js")>();
+  return { ...actual, assertZipWithinLimits: vi.fn(actual.assertZipWithinLimits) };
+});
 
 describe("extractXlsxText", () => {
   let dir: string;
@@ -94,4 +100,17 @@ describe("extractXlsxText", () => {
     );
     expect(lines.at(-1)).toBe("[1000 more rows omitted]");
   }, 30_000);
+
+  it("should reject before parsing when the archive exceeds the uncompressed size limit", async () => {
+    const actual = await vi.importActual<typeof zipLimits>("./zip-limits.js");
+    vi.mocked(zipLimits.assertZipWithinLimits).mockImplementationOnce((path) =>
+      actual.assertZipWithinLimits(path, 1),
+    );
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet("People").addRows([["Name"], ["Ana"]]);
+
+    await expect(extractXlsxText(await save(workbook))).rejects.toThrow(
+      "File is too large to process once uncompressed",
+    );
+  });
 });

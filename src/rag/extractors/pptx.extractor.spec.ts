@@ -3,6 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import JSZip from "jszip";
 import { extractPptxText } from "./pptx.extractor.js";
+import * as zipLimits from "./zip-limits.js";
+
+vi.mock("./zip-limits.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./zip-limits.js")>();
+  return { ...actual, assertLoadedZipWithinLimits: vi.fn(actual.assertLoadedZipWithinLimits) };
+});
 
 const NS =
   'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
@@ -302,5 +308,17 @@ describe("extractPptxText", () => {
     await writeFile(path, "not a zip");
 
     await expect(extractPptxText(path)).rejects.toThrow("Invalid presentation");
+  });
+
+  it("should reject with the size error when the archive exceeds the uncompressed size limit", async () => {
+    const actual = await vi.importActual<typeof zipLimits>("./zip-limits.js");
+    vi.mocked(zipLimits.assertLoadedZipWithinLimits).mockImplementationOnce((zip) =>
+      actual.assertLoadedZipWithinLimits(zip, 1),
+    );
+    const zip = buildZip([{ file: "slide1.xml", xml: slideXml(shape([para("A")])) }]);
+
+    await expect(extractPptxText(await save(zip))).rejects.toThrow(
+      "File is too large to process once uncompressed",
+    );
   });
 });

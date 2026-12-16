@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { XMLParser } from "fast-xml-parser";
 import JSZip from "jszip";
+import { assertLoadedZipWithinLimits } from "./zip-limits.js";
 
 // preserveOrder output: each element is `{ <tag>: children[], ":@"?: attributes }`,
 // each text node is `{ "#text": string }`.
@@ -110,6 +111,7 @@ export async function extractPptxText(path: string): Promise<string> {
   } catch {
     throw new Error("Invalid presentation");
   }
+  assertLoadedZipWithinLimits(zip);
 
   const presentationPath = "ppt/presentation.xml";
   const presentation = await readXml(zip, presentationPath);
