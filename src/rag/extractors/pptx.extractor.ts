@@ -54,13 +54,26 @@ function nodeText(node: XmlNode): string {
   return typeof value === "string" ? value : "";
 }
 
+/**
+ * Children to walk for an element: for `mc:AlternateContent`, only its first `Choice`
+ * (or its `Fallback` when there is no Choice), since both branches repeat the same content.
+ */
+function walkKids(node: XmlNode): XmlNode[] {
+  if (tagOf(node) !== "AlternateContent") return kids(node);
+  const children = kids(node);
+  const branch =
+    children.find((n) => tagOf(n) === "Choice") ??
+    children.find((n) => tagOf(n) === "Fallback");
+  return kids(branch);
+}
+
 function paragraphText(nodes: XmlNode[]): string {
   let text = "";
   for (const node of nodes) {
     const tag = tagOf(node);
     if (tag === "t") text += kids(node).map(nodeText).join("");
     else if (tag === "br") text += " ";
-    else if (tag !== "#text") text += paragraphText(kids(node));
+    else if (tag !== "#text") text += paragraphText(walkKids(node));
   }
   return text;
 }
@@ -76,7 +89,7 @@ function collectParagraphs(nodes: XmlNode[], dropped: Set<string>, out: string[]
       const line = paragraphText(kids(node)).trim();
       if (line) out.push(line);
     } else if (!(tag === "sp" && dropped.has(placeholderType(node) ?? ""))) {
-      collectParagraphs(kids(node), dropped, out);
+      collectParagraphs(walkKids(node), dropped, out);
     }
   }
 }

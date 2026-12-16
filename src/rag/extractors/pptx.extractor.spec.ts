@@ -196,6 +196,25 @@ describe("extractPptxText", () => {
     );
   });
 
+  it.each([
+    {
+      name: "a Choice and a Fallback",
+      inner: (x: string) =>
+        `<mc:Choice Requires="a14">${x}</mc:Choice><mc:Fallback>${x}</mc:Fallback>`,
+    },
+    { name: "only a Fallback", inner: (x: string) => `<mc:Fallback>${x}</mc:Fallback>` },
+  ])(
+    "should output the alternate text once when an AlternateContent has $name",
+    async ({ inner }) => {
+      const alternate =
+        '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+        `${inner(shape([para("X")]))}</mc:AlternateContent>`;
+      const zip = buildZip([{ file: "slide1.xml", xml: slideXml(alternate) }]);
+
+      await expect(extractPptxText(await save(zip))).resolves.toBe("Slide 1\nX");
+    },
+  );
+
   it("should render a line break as a space when a paragraph has a break between runs", async () => {
     const paragraph = `<a:p>${run("Hello")}<a:br><a:rPr lang="en-US"/></a:br>${run("world")}</a:p>`;
     const zip = buildZip([{ file: "slide1.xml", xml: slideXml(shape([paragraph])) }]);
