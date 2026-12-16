@@ -11,6 +11,7 @@ import { AuthModule } from "./auth/auth.module.js";
 import { ClassroomModule } from "./classroom/classroom.module.js";
 import { CLASSROOM_SCOPES } from "./classroom/google-integration.service.js";
 import { DocumentsModule } from "./documents/documents.module.js";
+import { HealthController } from "./health.controller.js";
 import { PaymentModule } from "./payment/payment.module.js";
 import { RagModule } from "./rag/rag.module.js";
 import { OlafModule } from "./shared/crons/cont_olaf/olaf.module.js";
@@ -18,7 +19,6 @@ import { BeliargeModule } from "./shared/crons/mr_beliarge/beliarge.module.js";
 import { SharedModule } from "./shared/shared.module.js";
 import { SubscriptionModule } from "./subscription/subscription.module.js";
 import { UsageModule } from "./usage/usage.module.js";
-import { HealthController } from "./health.controller.js";
 
 /**
  * The OIDC callback URL with `:provider` in it, which the library replaces by
