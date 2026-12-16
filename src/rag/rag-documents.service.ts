@@ -8,21 +8,18 @@ import {
 import { InjectDrizzle } from "@nestjs/drizzle";
 import { and, count, eq, lt } from "drizzle-orm";
 import { NodePgDatabase } from "drizzle-orm/node-postgres";
-import { open, readdir, stat, unlink } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { readdir, stat, unlink } from "node:fs/promises";
+import { join } from "node:path";
 import { RAG_TEMP_DIR } from "./rag.constants.js";
 import { ragChunksTable } from "../db/schemas/rag-chunk.js";
 import {
   ragDocumentsTable,
   type RagDocument,
 } from "../db/schemas/rag-document.js";
+import { assertSupportedFile } from "./file-types.js";
 import { RagService } from "./rag.service.js";
 import { UsageService, type UsageSubject } from "../usage/usage.service.js";
 
-const PDF_MIME = "application/pdf";
-const DOCX_MIME =
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-const OCTET_STREAM = "application/octet-stream";
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The processing queue lives in memory, so a restart orphans PROCESSING rows.
@@ -118,7 +115,7 @@ export class RagDocumentsService implements OnModuleInit {
     }
 
     try {
-      await this.assertSupported(file);
+      await assertSupportedFile(file);
       this.assertConversationId(conversationId);
     } catch (error) {
       await this.removeFile(file.path);
@@ -225,47 +222,6 @@ export class RagDocumentsService implements OnModuleInit {
       conversationId: document.conversationId,
       createdAt: document.createdAt,
     };
-  }
-
-  private async assertSupported(file: Express.Multer.File): Promise<void> {
-    const extension = extname(file.originalname).toLowerCase();
-
-    if (extension !== ".pdf" && extension !== ".docx") {
-      throw new BadRequestException(
-        "Unsupported file type. Only PDF and DOCX are allowed",
-      );
-    }
-
-    if (
-      file.mimetype !== PDF_MIME &&
-      file.mimetype !== DOCX_MIME &&
-      file.mimetype !== OCTET_STREAM
-    ) {
-      throw new BadRequestException("Unsupported file MIME type");
-    }
-
-    const header = Buffer.alloc(4);
-    const handle = await open(file.path, "r");
-
-    try {
-      await handle.read(header, 0, header.length, 0);
-    } finally {
-      await handle.close();
-    }
-
-    if (extension === ".pdf" && header.toString("latin1") !== "%PDF") {
-      throw new BadRequestException("File is not a valid PDF");
-    }
-
-    const isZip =
-      header[0] === 0x50 &&
-      header[1] === 0x4b &&
-      header[2] === 0x03 &&
-      header[3] === 0x04;
-
-    if (extension === ".docx" && !isZip) {
-      throw new BadRequestException("File is not a valid DOCX");
-    }
   }
 
   private assertConversationId(conversationId?: string): void {

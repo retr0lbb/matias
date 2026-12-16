@@ -11,11 +11,23 @@ import {
 } from "../db/schemas/rag-document.js";
 import { chunkText, type TextChunk } from "./chunker.js";
 import { EmbeddingService } from "./embedding.service.js";
+import { extractCsvText } from "./extractors/csv.extractor.js";
 import { extractDocxText } from "./extractors/docx.extractor.js";
 import { extractPdfText } from "./extractors/pdf.extractor.js";
+import { extractPptxText } from "./extractors/pptx.extractor.js";
+import { extractXlsxText } from "./extractors/xlsx.extractor.js";
 
 const CHUNK_INSERT_BATCH_SIZE = 1000;
 const SEARCH_LIMIT = 5;
+
+const TEXT_EXTRACTORS: Record<string, (path: string) => Promise<string>> = {
+  ".pdf": extractPdfText,
+  ".docx": extractDocxText,
+  ".pptx": extractPptxText,
+  ".ppsx": extractPptxText,
+  ".xlsx": extractXlsxText,
+  ".csv": extractCsvText,
+};
 
 export interface RagSearchResult {
   chunkId: string;
@@ -182,15 +194,12 @@ export class RagService {
   private extractText(document: RagDocument): Promise<string> {
     const extension = extname(document.filename).toLowerCase();
 
-    if (extension === ".pdf") {
-      return extractPdfText(document.storagePath);
+    const extractor = TEXT_EXTRACTORS[extension];
+    if (extractor === undefined) {
+      throw new Error("Unsupported file type");
     }
 
-    if (extension === ".docx") {
-      return extractDocxText(document.storagePath);
-    }
-
-    throw new Error("Unsupported file type");
+    return extractor(document.storagePath);
   }
 
   private async markFailed(documentId: string, error: string): Promise<void> {

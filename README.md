@@ -16,7 +16,7 @@ MATIAS is a NestJS API that helps teachers with AI. It offers:
 | Database  | PostgreSQL 16 with pgvector, through Drizzle ORM (`drizzle/` holds the migrations)               |
 | Auth      | `@nestjs/authentication`: session cookie, email and password, Google OIDC, email verification    |
 | AI        | Gemini (`@google/genai`), for chat, embeddings and documents                                     |
-| Documents | Generated from the chat as validated JSON; `pdf-parse` and `mammoth` read uploads; Playwright renders PDFs; `docx` builds Word files |
+| Documents | Generated from the chat as validated JSON; `pdf-parse`, `mammoth`, `exceljs`, `csv-parse`, `jszip` and `fast-xml-parser` read uploads; Playwright renders PDFs; `docx` builds Word files |
 | Payments  | Asaas (PIX and credit card), with webhooks and two reconciliation cron jobs                      |
 | Email     | `@nestjs/mail`, sent through Resend, or written to the log when `RESEND_API_KEY` is not set      |
 | Tests     | Vitest; see [`AGENTS.md`](AGENTS.md) and [`specs/TEST.md`](specs/TEST.md)                        |
@@ -151,7 +151,7 @@ Errors found before the stream starts (auth, validation, plan) come back as norm
 
 | Method | Path                  | Auth     | Requires                                                                                           | Returns / notes                                                      |
 | ------ | --------------------- | -------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| POST   | `/rag/documents`      | Verified | `multipart/form-data` with field `file` (`.pdf` or `.docx`). `conversationId?` in the query or body | The document record. It is processed (parsed and embedded) in the background |
+| POST   | `/rag/documents`      | Verified | `multipart/form-data` with field `file` (`.pdf`, `.docx`, `.pptx`, `.ppsx`, `.xlsx` or `.csv`). `conversationId?` in the query or body | The document record. It is processed (parsed and embedded) in the background |
 | POST   | `/rag/documents/batch`| Verified | `multipart/form-data` with field `files` (1 to 10 files, 20 MB each at most). `conversationId?`      | One record per file. Gives `400` when no file is sent                |
 | GET    | `/rag/documents/:id`  | Verified | Path `id`                                                                                          | The processing status of the document                                |
 
