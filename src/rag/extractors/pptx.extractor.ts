@@ -3,6 +3,8 @@ import { posix } from "node:path";
 import { XMLParser } from "fast-xml-parser";
 import JSZip from "jszip";
 
+// preserveOrder output: each element is `{ <tag>: children[], ":@"?: attributes }`,
+// each text node is `{ "#text": string }`.
 type XmlNode = Record<string, unknown>;
 
 const SLIDE_DROPPED = new Set(["sldNum", "dt", "ftr"]);
@@ -11,9 +13,9 @@ const NOTES_DROPPED = new Set(["sldImg", "sldNum", "dt", "ftr", "hdr"]);
 // Tag prefixes are stripped, attribute prefixes are kept: on <p:sldId>,
 // removeNSPrefix would collapse `id` and `r:id` into one `@_id` key.
 const parser = new XMLParser({
+  preserveOrder: true,
   ignoreAttributes: false,
   ignoreDeclaration: true,
-  isArray: () => true,
   parseTagValue: false,
   trimValues: false,
   transformTagName: (name) => name.slice(name.indexOf(":") + 1),
@@ -22,62 +24,70 @@ const parser = new XMLParser({
 const isNode = (value: unknown): value is XmlNode =>
   typeof value === "object" && value !== null;
 
-function children(node: XmlNode | undefined, name: string): XmlNode[] {
-  const value = node?.[name];
+function tagOf(node: XmlNode): string {
+  return Object.keys(node).find((k) => k !== ":@") ?? "";
+}
+
+function kids(node: XmlNode | undefined): XmlNode[] {
+  const value = node ? node[tagOf(node)] : undefined;
   return Array.isArray(value) ? value.filter(isNode) : [];
 }
 
+/** Elements named `path[last]`, reached through the first match of each earlier step. */
+function find(nodes: XmlNode[], name: string, ...rest: string[]): XmlNode[] {
+  const matches = nodes.filter((n) => tagOf(n) === name);
+  const [next, ...tail] = rest;
+  return next === undefined ? matches : find(kids(matches[0]), next, ...tail);
+}
+
 function attr(node: XmlNode | undefined, test: (key: string) => boolean): string | undefined {
-  const key = node && Object.keys(node).find((k) => k.startsWith("@_") && test(k.slice(2)));
-  const value = key ? (node[key] as unknown[])[0] : undefined;
+  const attributes = node?.[":@"];
+  if (!isNode(attributes)) return undefined;
+  const key = Object.keys(attributes).find((k) => k.startsWith("@_") && test(k.slice(2)));
+  const value = key ? attributes[key] : undefined;
   return typeof value === "string" ? value : undefined;
 }
 
-function elementKeys(node: XmlNode): string[] {
-  return Object.keys(node).filter((k) => !k.startsWith("@_") && k !== "#text");
+function nodeText(node: XmlNode): string {
+  const value = node["#text"];
+  return typeof value === "string" ? value : "";
 }
 
-function runText(node: XmlNode): string {
+function paragraphText(nodes: XmlNode[]): string {
   let text = "";
-  for (const key of elementKeys(node)) {
-    for (const item of node[key] as unknown[]) {
-      if (key === "t") {
-        const value = isNode(item) ? item["#text"] : item;
-        text += typeof value === "string" ? value : "";
-      } else if (isNode(item)) {
-        text += runText(item);
-      }
-    }
+  for (const node of nodes) {
+    const tag = tagOf(node);
+    if (tag === "t") text += kids(node).map(nodeText).join("");
+    else if (tag === "br") text += " ";
+    else if (tag !== "#text") text += paragraphText(kids(node));
   }
   return text;
 }
 
 function placeholderType(shape: XmlNode): string | undefined {
-  const nvPr = children(children(shape, "nvSpPr")[0], "nvPr")[0];
-  return attr(children(nvPr, "ph")[0], (k) => k === "type");
+  return attr(find(kids(shape), "nvSpPr", "nvPr", "ph")[0], (k) => k === "type");
 }
 
-function collectParagraphs(node: XmlNode, dropped: Set<string>, out: string[]): void {
-  for (const key of elementKeys(node)) {
-    for (const item of children(node, key)) {
-      if (key === "p") {
-        const line = runText(item).trim();
-        if (line) out.push(line);
-      } else if (!(key === "sp" && dropped.has(placeholderType(item) ?? ""))) {
-        collectParagraphs(item, dropped, out);
-      }
+function collectParagraphs(nodes: XmlNode[], dropped: Set<string>, out: string[]): void {
+  for (const node of nodes) {
+    const tag = tagOf(node);
+    if (tag === "p") {
+      const line = paragraphText(kids(node)).trim();
+      if (line) out.push(line);
+    } else if (!(tag === "sp" && dropped.has(placeholderType(node) ?? ""))) {
+      collectParagraphs(kids(node), dropped, out);
     }
   }
 }
 
-async function readXml(zip: JSZip, path: string): Promise<XmlNode | undefined> {
+async function readXml(zip: JSZip, path: string): Promise<XmlNode[] | undefined> {
   const file = zip.file(path);
-  return file ? (parser.parse(await file.async("string")) as XmlNode) : undefined;
+  return file ? (parser.parse(await file.async("string")) as XmlNode[]) : undefined;
 }
 
 async function readRels(zip: JSZip, part: string): Promise<XmlNode[]> {
   const relsPath = posix.join(posix.dirname(part), "_rels", `${posix.basename(part)}.rels`);
-  return children(children(await readXml(zip, relsPath), "Relationships")[0], "Relationship");
+  return find((await readXml(zip, relsPath)) ?? [], "Relationships", "Relationship");
 }
 
 function resolveTarget(part: string, target: string): string {
@@ -86,14 +96,9 @@ function resolveTarget(part: string, target: string): string {
     : posix.normalize(posix.join(posix.dirname(part), target));
 }
 
-async function partText(
-  zip: JSZip,
-  path: string,
-  dropped: Set<string>,
-): Promise<string[]> {
-  const xml = await readXml(zip, path);
+async function partText(zip: JSZip, path: string, dropped: Set<string>): Promise<string[]> {
   const lines: string[] = [];
-  if (xml) collectParagraphs(xml, dropped, lines);
+  collectParagraphs((await readXml(zip, path)) ?? [], dropped, lines);
   return lines;
 }
 
@@ -117,10 +122,9 @@ export async function extractPptxText(path: string): Promise<string> {
     if (id && target) targets.set(id, resolveTarget(presentationPath, target));
   }
 
-  const sldIdLst = children(children(presentation, "presentation")[0], "sldIdLst")[0];
   const blocks: string[] = [];
   let number = 0;
-  for (const sldId of children(sldIdLst, "sldId")) {
+  for (const sldId of find(presentation, "presentation", "sldIdLst", "sldId")) {
     number++;
     const relId = attr(sldId, (k) => /^[^:]+:id$/.test(k));
     const slidePath = relId ? targets.get(relId) : undefined;

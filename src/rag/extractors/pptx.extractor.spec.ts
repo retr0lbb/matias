@@ -174,6 +174,37 @@ describe("extractPptxText", () => {
     );
   });
 
+  it("should output shapes in document order when the spTree mixes shapes and a grouped shape", async () => {
+    const group = `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="3" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      ${shape([para("Second")])}
+    </p:grpSp>`;
+    const zip = buildZip([
+      {
+        file: "slide1.xml",
+        xml: slideXml(shape([para("First")]), group, shape([para("Third")])),
+      },
+    ]);
+
+    await expect(extractPptxText(await save(zip))).resolves.toBe(
+      "Slide 1\nFirst\nSecond\nThird",
+    );
+  });
+
+  it("should render a line break as a space when a paragraph has a break between runs", async () => {
+    const paragraph = `<a:p>${run("Hello")}<a:br><a:rPr lang="en-US"/></a:br>${run("world")}</a:p>`;
+    const zip = buildZip([{ file: "slide1.xml", xml: slideXml(shape([paragraph])) }]);
+
+    await expect(extractPptxText(await save(zip))).resolves.toBe("Slide 1\nHello world");
+  });
+
+  it("should keep runs and fields in order when a paragraph has a field between runs", async () => {
+    const field = `<a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:rPr lang="en-US"/><a:t>5</a:t></a:fld>`;
+    const paragraph = `<a:p>${run("Page ")}${field}${run(" of 10")}</a:p>`;
+    const zip = buildZip([{ file: "slide1.xml", xml: slideXml(shape([paragraph])) }]);
+
+    await expect(extractPptxText(await save(zip))).resolves.toBe("Slide 1\nPage 5 of 10");
+  });
+
   it("should append Notes without slide image or slide number placeholders when the slide has notes", async () => {
     const zip = buildZip([
       {
