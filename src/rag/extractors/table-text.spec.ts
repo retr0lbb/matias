@@ -54,6 +54,16 @@ describe("formatTable", () => {
     expect(lines[MAX_TABLE_ROWS]).toBe("[2 more rows omitted]");
   });
 
+  it("should add the caller's omitted count to the omitted line when omittedRows is given", () => {
+    const rows: string[][] = [["A"]];
+    for (let i = 0; i < MAX_TABLE_ROWS + 2; i++) rows.push([String(i)]);
+
+    const lines = formatTable(rows, undefined, 3).split("\n");
+
+    expect(lines).toHaveLength(MAX_TABLE_ROWS + 1);
+    expect(lines[MAX_TABLE_ROWS]).toBe("[5 more rows omitted]");
+  });
+
   it("should return an empty string when there are only headers", () => {
     expect(formatTable([["A", "B"]])).toBe("");
   });

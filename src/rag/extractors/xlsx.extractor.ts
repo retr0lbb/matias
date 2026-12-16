@@ -1,5 +1,5 @@
 import ExcelJS from "exceljs";
-import { formatTable } from "./table-text.js";
+import { MAX_TABLE_ROWS, formatTable } from "./table-text.js";
 
 function cellText(cell: ExcelJS.Cell): string {
   const value = cell.value;
@@ -30,16 +30,28 @@ export async function extractXlsxText(path: string): Promise<string> {
 
   const blocks: string[] = [];
   workbook.eachSheet((worksheet) => {
+    // columnCount walks every row in exceljs, so read it once per sheet.
+    const columnCount = worksheet.columnCount;
+    const rowCount = worksheet.rowCount;
     const rows: string[][] = [];
-    for (let r = 1; r <= worksheet.rowCount; r++) {
+    let kept = 0;
+    let omitted = 0;
+    for (let r = 1; r <= rowCount; r++) {
       const row = worksheet.getRow(r);
       const cells: string[] = [];
-      for (let c = 1; c <= worksheet.columnCount; c++) {
+      for (let c = 1; c <= columnCount; c++) {
         cells.push(cellText(row.getCell(c)));
       }
-      rows.push(cells);
+      if (!cells.some((value) => value !== "")) continue;
+      // Keep the header row plus MAX_TABLE_ROWS data rows; only count the rest.
+      if (kept <= MAX_TABLE_ROWS) {
+        rows.push(cells);
+        kept++;
+      } else {
+        omitted++;
+      }
     }
-    const block = formatTable(rows, worksheet.name);
+    const block = formatTable(rows, worksheet.name, omitted);
     if (block) blocks.push(block);
   });
 

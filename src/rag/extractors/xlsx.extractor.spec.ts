@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import ExcelJS from "exceljs";
+import { MAX_TABLE_ROWS } from "./table-text.js";
 import { extractXlsxText } from "./xlsx.extractor.js";
 
 describe("extractXlsxText", () => {
@@ -72,4 +73,25 @@ describe("extractXlsxText", () => {
       "Sheet: Late\nNome: Ana | Nota: 9",
     );
   });
+
+  it("should extract quickly and report the omitted rows when the sheet has 6000 rows of 10 columns", async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Big");
+    const columns = Array.from({ length: 10 }, (_, c) => `C${c + 1}`);
+    sheet.addRow(columns);
+    for (let r = 0; r < 6000; r++) sheet.addRow(columns.map((_, c) => `${r}-${c}`));
+    const path = await save(workbook);
+
+    const started = performance.now();
+    const text = await extractXlsxText(path);
+    const duration = performance.now() - started;
+
+    const lines = text.split("\n");
+    expect(duration).toBeLessThan(5000);
+    expect(lines).toHaveLength(MAX_TABLE_ROWS + 2);
+    expect(lines[MAX_TABLE_ROWS]).toBe(
+      columns.map((name, c) => `${name}: ${MAX_TABLE_ROWS - 1}-${c}`).join(" | "),
+    );
+    expect(lines.at(-1)).toBe("[1000 more rows omitted]");
+  }, 30_000);
 });

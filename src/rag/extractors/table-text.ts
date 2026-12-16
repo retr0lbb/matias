@@ -4,14 +4,16 @@ export const MAX_TABLE_ROWS = 5000;
  * Turns table rows into retrieval-friendly lines: `Header: value | Header: value`.
  * The first row with content holds the headers (leading empty rows are dropped);
  * values are expected to be trimmed already.
+ * `omittedRows` counts data rows with content the caller already dropped past the cap;
+ * it is added to the `[<n> more rows omitted]` line.
  * Returns "" when there are no data rows with content.
  */
-export function formatTable(rows: string[][], title?: string): string {
+export function formatTable(rows: string[][], title?: string, omittedRows = 0): string {
   const start = rows.findIndex((row) => row.some((value) => value !== ""));
   const [headers = [], ...dataRows] = start === -1 ? [] : rows.slice(start);
 
   const lines: string[] = [];
-  let omitted = 0;
+  let omitted = omittedRows;
 
   for (const row of dataRows) {
     const parts: string[] = [];
