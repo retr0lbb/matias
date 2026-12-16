@@ -15,9 +15,9 @@ describe("extractCsvText", () => {
     vi.clearAllMocks();
   });
 
-  const write = async (content: string): Promise<string> => {
+  const write = async (content: string | Buffer): Promise<string> => {
     const path = join(dir, "file.csv");
-    await writeFile(path, content, "utf8");
+    await writeFile(path, content);
     return path;
   };
 
@@ -30,9 +30,36 @@ describe("extractCsvText", () => {
   });
 
   it("should read headers without a BOM when the file is semicolon-delimited with a BOM", async () => {
-    const path = await write("﻿Nome;Nota\nAna;9,5");
+    const path = await write("\uFEFFNome;Nota\nAna;9,5");
 
     await expect(extractCsvText(path)).resolves.toBe("Nome: Ana | Nota: 9,5");
+  });
+
+  it("should decode accents when the file is Windows-1252 encoded", async () => {
+    // Windows-1252 bytes: 0xE1 is "á", 0xE3 is "ã" (both invalid as UTF-8 here).
+    const path = await write(
+      Buffer.concat([
+        Buffer.from("Matem", "ascii"),
+        Buffer.from([0xe1]),
+        Buffer.from("tica;Aluno\n9;Jo", "ascii"),
+        Buffer.from([0xe3]),
+        Buffer.from("o", "ascii"),
+      ]),
+    );
+
+    await expect(extractCsvText(path)).resolves.toBe("Matemática: 9 | Aluno: João");
+  });
+
+  it("should decode accents when the file is UTF-8 encoded", async () => {
+    const path = await write("Matemática;Aluno\n9;João");
+
+    await expect(extractCsvText(path)).resolves.toBe("Matemática: 9 | Aluno: João");
+  });
+
+  it("should keep a stray quote as text when it appears inside an unquoted field", async () => {
+    const path = await write('Item,Size\nTV,5" tela');
+
+    await expect(extractCsvText(path)).resolves.toBe('Item: TV | Size: 5" tela');
   });
 
   it("should label extra cells with Column N when a row has more cells than headers", async () => {
