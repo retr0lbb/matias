@@ -29,6 +29,16 @@ describe("formatTable", () => {
     ).toBe("A: 1 | Column 2: 2 | Column 3: 3");
   });
 
+  it("should take the first non-empty row as headers when the table starts with empty rows", () => {
+    expect(
+      formatTable([
+        ["", ""],
+        ["Nome", "Nota"],
+        ["Ana", "9"],
+      ]),
+    ).toBe("Nome: Ana | Nota: 9");
+  });
+
   it("should prefix the title when a title is given", () => {
     expect(formatTable([["A"], ["1"]], "Notas")).toBe("Sheet: Notas\nA: 1");
   });

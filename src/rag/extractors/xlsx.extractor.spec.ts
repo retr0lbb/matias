@@ -61,4 +61,15 @@ describe("extractXlsxText", () => {
       "Sheet: Gaps\nC: last",
     );
   });
+
+  it("should use row 3 as headers when the sheet starts with two empty rows", async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Late");
+    sheet.getRow(3).values = ["Nome", "Nota"];
+    sheet.getRow(4).values = ["Ana", 9];
+
+    await expect(extractXlsxText(await save(workbook))).resolves.toBe(
+      "Sheet: Late\nNome: Ana | Nota: 9",
+    );
+  });
 });
