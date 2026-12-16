@@ -86,7 +86,7 @@ Correções:
 - Fila distribuída / retry persistente (BullMQ, Redis). Ver "Shortcuts".
 - Endpoint de deleção de documentos/chunks.
 - Metadados de citação (página do PDF, seção/heading do DOCX).
-- Suporte a outros formatos (TXT, XLSX, PPTX, imagens) e a `.doc` antigo (só `.docx`).
+- Suporte a outros formatos (TXT, imagens) e aos formatos antigos `.doc`, `.ppt` e `.xls`. XLSX, CSV, PPTX e PPSX foram adicionados depois; ver [`specs/rag-office-formats-design.md`](rag-office-formats-design.md).
 - Alterar o `DocumentsModule` ou o handler `memeMax`.
 - Interface de UI. Apenas API.
 
