@@ -30,7 +30,6 @@ export class AuthController {
 		}
 
 		const { session } = await this.signInService.signIn(user.id, { method: "password" });
-		console.log(session);
 
 		return { mfaRequired: session.mfa === "pending" };
 	}

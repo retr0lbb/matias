@@ -124,7 +124,6 @@ export const createDbMock = () => {
 				return chain;
 			},
 			for: record("lock"),
-			// biome-ignore lint/suspicious/noThenProperty: Drizzle builders are thenables
 			// oxlint-disable-next-line unicorn/no-thenable -- Drizzle builders are thenables
 			then<Fulfilled = unknown[], Rejected = never>(
 				onFulfilled?: ((rows: unknown[]) => Fulfilled | PromiseLike<Fulfilled>) | null,
@@ -208,6 +207,8 @@ export const buildUser = (overrides: Partial<User> = {}): User => ({
 	googleSubject: null,
 	createdAt: JAN_1,
 	cycleAnchorAt: JAN_1,
+	accountStatus: "ACTIVE",
+	updatedAt: null,
 	...overrides,
 });
 

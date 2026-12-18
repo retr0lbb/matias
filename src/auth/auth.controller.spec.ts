@@ -18,6 +18,8 @@ const buildUser = (overrides: Partial<User> = {}): User => ({
 	passwordHash: "hashed-password",
 	loginProvider: "LOCAL",
 	googleSubject: null,
+	accountStatus: "ACTIVE",
+	updatedAt: null,
 	createdAt: new Date("2026-01-01T00:00:00.000Z"),
 	cycleAnchorAt: new Date("2026-01-01T00:00:00.000Z"),
 	...overrides,
