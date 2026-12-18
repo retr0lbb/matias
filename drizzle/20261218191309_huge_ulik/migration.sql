@@ -1,0 +1,1 @@
+ALTER TABLE "account_exclusion_requests" RENAME COLUMN "expires_in" TO "expires_at";

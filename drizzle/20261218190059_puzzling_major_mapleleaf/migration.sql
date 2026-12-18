@@ -1,0 +1,2 @@
+ALTER TABLE "account_exclusion_requests" ADD COLUMN "userId" uuid;--> statement-breakpoint
+ALTER TABLE "account_exclusion_requests" ADD CONSTRAINT "account_exclusion_requests_userId_users_id_fkey" FOREIGN KEY ("userId") REFERENCES "users"("id");
